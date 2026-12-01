@@ -11,7 +11,17 @@ config/student.json
 logs/
 # Downloaded price history: reproducible with --fetch-candles,
 # and large enough to make a repository unpleasant to clone.
-data/candles/
+#
+# One file is the exception, and it is tracked on purpose: `tradebot --check`
+# replays stored candles, and the Dockerfile earns that check at build time.
+# A build reads a fresh clone - Railway's does, and so does a student's kit,
+# which is `git archive` - so a gitignored input means a build that works on
+# the machine that downloaded the candles and nowhere else. A pattern ending
+# in `/` would stop git descending at all, hence `/**` and the parents back.
+data/candles/**
+!data/candles/grvt/
+!data/candles/grvt/BTC_USDT_Perp/
+!data/candles/grvt/BTC_USDT_Perp/1m.csv
 *.log
 
 # Python

@@ -37,7 +37,9 @@ COPY config ./config
 #     minutes re-proving what the build already proved
 #   - the report is baked in, so it is not something a volume can forge
 # The check needs pytest, the strategy's own tests and stored candles. None of
-# the three belong in an image that trades, so they stay in this stage.
+# the three belong in an image that trades, so they stay in this stage. The
+# candles are the one file under data/ that is tracked rather than downloaded,
+# because a build reads a fresh clone: see the note in .gitignore.
 FROM base AS check
 
 COPY tests ./tests
@@ -48,7 +50,11 @@ COPY data ./data
 # TESTS layer reports "not run" and the verdict is NOT YET. Editable leaves
 # the package at /app, where tests/ is.
 RUN pip install -e ".[test]"
-RUN tradebot --check --config config/testnet.yaml --log-file /app/proof/tradebot.log
+# --since, not the default 365 days back from today: the replay window has to
+# contain the stored candles, and a window measured from "now" walks off the
+# end of a fixed fixture. Any date at or before the fixture's first bar does,
+# and newer candles still fall inside it, so this needs no upkeep.
+RUN tradebot --check --config config/testnet.yaml         --since 2026-11-15 --log-file /app/proof/tradebot.log
 
 # --- what ships -------------------------------------------------------------
 FROM base AS runtime

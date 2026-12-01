@@ -33,3 +33,31 @@ jobs:
         run: python tools/build_agent_files.py --check
       - name: Dashboard tests
         run: node --test dashboard/test/pipeline.test.js dashboard/test/tail.test.js dashboard/test/server.test.js
+
+  image:
+    # The image gets a job of its own because the bug it catches cannot be
+    # caught anywhere else. A build reads a fresh clone - Railway's does, and
+    # a student's kit is `git archive` - while a developer builds from a
+    # working tree that may hold files git never saw. That is not
+    # hypothetical: the first version of this Dockerfile built here and failed
+    # on a clone, because the candles its build-time `--check` replays were
+    # gitignored. A green pytest says nothing about any of it.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The build runs the strategy's own tests and a replay inside its check
+      # stage, so a failure here can mean the image is wrong or the strategy
+      # is. The build log says which.
+      - name: Build the image
+        run: docker build -t tradebot:ci .
+      - name: The GRVT SDK shipped, so the image can reach an exchange
+        run: docker run --rm tradebot:ci python -c "import pysdk"
+      - name: The clearance the build earned shipped with it
+        run: >-
+          docker run --rm tradebot:ci python -c
+          "import json; r=json.load(open('/app/proof/check-ping_pong.json'));
+          assert r['passed'] is True, r; print('cleared for', r['market'])"
+      # The check stage's inputs are not supposed to survive into the image
+      # that trades. If they start to, the stages have been collapsed.
+      - name: The test fixtures did not ship
+        run: docker run --rm tradebot:ci sh -c "! test -e /app/tests && ! test -e /app/data"

@@ -11,6 +11,13 @@ __pycache__/
 board/
 dashboard/
 docs/
+
+# Neither of these is in git: they are added to the student kit after
+# `git archive`, by tools/student-kit.ps1. A student who builds the image is
+# building from that folder, and without these lines they ship 65 MB of
+# Windows binaries into a Linux build context to be thrown away.
+board-pack/
+TradeBot.exe
 ai/
 tools/
 logs/
