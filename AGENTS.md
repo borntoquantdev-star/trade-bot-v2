@@ -114,10 +114,23 @@ layers may import an outer one.
 ## Before you say you are done
 
 ```bash
-pytest                              # must pass offline
-ruff check tradebot tests           # must be clean
-black --check tradebot tests
+pytest                                      # must pass offline
+ruff check tradebot tests tools             # must be clean
+black --check tradebot tests tools
+mypy tradebot
 python tools/build_agent_files.py --check   # generated files up to date
+```
+
+That list is what CI runs, in the same scope - `tools/` included, and
+`mypy` among them. A checklist shorter than the gate teaches people that
+a red build is normal.
+
+Touched the `Dockerfile`, `.dockerignore` or `.gitignore`? The image is
+built from a clone - Railway's deploy is, and the student kit is `git
+archive` - so building in your own folder proves nothing about either:
+
+```bash
+git archive $(git write-tree) | tar -x -C /tmp/clean && docker build /tmp/clean
 ```
 
 ## Things that are deliberately missing

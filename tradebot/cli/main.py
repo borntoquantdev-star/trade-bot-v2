@@ -644,10 +644,17 @@ def _strategy_listing(args: argparse.Namespace) -> dict[str, Any]:
     rows = []
     for name, cls in sorted(STRATEGIES.items()):
         source = inspect.getsourcefile(cls)
-        try:
-            file = Path(source).resolve().relative_to(Path.cwd().resolve()).as_posix()
-        except (TypeError, ValueError):
-            file = source or ""
+        if source is None:
+            # A class with no file behind it: defined in a REPL, or exec'd
+            # from a string. Its name is the only thing there is to say.
+            file = ""
+        else:
+            try:
+                file = Path(source).resolve().relative_to(Path.cwd().resolve()).as_posix()
+            except ValueError:
+                # Outside the folder this command was run from, so there is no
+                # relative path to show. The absolute one is still useful.
+                file = source
         check = None
         if config is not None:
             why = check_clearance(name, cls, config, folder)

@@ -34,7 +34,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 from types import FrameType
-from typing import Any
+from typing import Any, Literal
 
 #: The package whose lines are worth keeping.  Everything else - the standard
 #: library, the HTTP client, the exchange SDK - is somebody else's code, and
@@ -129,7 +129,15 @@ class Trace:
         self._adopt(caller)
         return self
 
-    def __exit__(self, *_: Any) -> bool:
+    def __exit__(self, *_: Any) -> Literal[False]:
+        # Literal[False] rather than bool, and it is not pedantry: a plain
+        # `bool` tells a type checker this block *might* swallow an
+        # exception, so the code after any `with Trace(...)` is reachable.
+        # Every function whose whole body is one of these blocks then looks
+        # like it can fall off the end without returning - which is what
+        # `tick` and `flatten` were reported for. Recording must never
+        # change what the bot does (rule 9), and swallowing an exception
+        # would be the loudest possible way to break that.
         self.stop()
         return False
 
