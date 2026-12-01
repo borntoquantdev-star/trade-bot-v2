@@ -818,3 +818,49 @@ def test_without_a_stop_file_the_wait_is_one_plain_sleep(tmp_path):
     slept: list[float] = []
     engine._nap(60, slept.append)
     assert slept == [60]
+
+
+def test_asking_to_stop_ends_the_loop_before_the_next_tick(tmp_path):
+    engine = _engine_with_stop(tmp_path)
+
+    def ask(_seconds):
+        engine.ask_to_stop()
+
+    assert engine.run(max_iterations=10, sleeper=ask) == 0
+    assert engine.ticks == 1
+    assert engine.stopped_on_request is True
+
+
+def test_asking_to_stop_needs_no_stop_file(tmp_path):
+    # A SIGTERM arrives whether or not the board is watching, and a host
+    # that is taking the disk away is the worst moment to need to write to it.
+    engine, _, _ = make_engine(tmp_path, strategy=ScriptedStrategy(side=None))
+    engine.stop_path = None
+
+    def ask(_seconds):
+        engine.ask_to_stop()
+
+    assert engine.run(max_iterations=10, sleeper=ask) == 0
+    assert engine.ticks == 1
+    assert engine.stopped_on_request is True
+
+
+def test_waiting_for_the_next_tick_wakes_early_when_asked_to_stop(tmp_path):
+    engine = _engine_with_stop(tmp_path)
+    slept: list[float] = []
+
+    def nap(seconds):
+        slept.append(seconds)
+        engine.ask_to_stop()
+
+    engine._nap(60, nap)
+    assert slept == [0.5]
+
+
+def test_a_stop_asked_for_mid_tick_still_saves_the_state(tmp_path):
+    # The point of the polite stop: what the bot knows reaches the disk.
+    engine = _engine_with_stop(tmp_path)
+    engine.ask_to_stop()
+    assert engine.run(max_iterations=10, sleeper=lambda _s: None) == 0
+    assert engine.ticks == 0
+    assert engine.state_path.exists()

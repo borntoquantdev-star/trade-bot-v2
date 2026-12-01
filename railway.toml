@@ -1,0 +1,28 @@
+# How Railway runs this repository. TOML rather than railway.json only so
+# that the two decisions below can say why they were made.
+
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+# Trading a GRVT testnet account. The paths are not decoration:
+#
+#   --log-file /app/proof/...   the folder a run reads its `--check` clearance
+#                               from is the folder its log file is in. The
+#                               Dockerfile bakes the report into /app/proof,
+#                               so the log file has to point there too or a
+#                               live run refuses to start.
+#   everything else /data       the volume. The state file carries a halt the
+#                               bot gave itself; leave it on the container's
+#                               own disk and a redeploy clears the halt for
+#                               you, which is the opposite of what a kill
+#                               switch is for.
+startCommand = "tradebot --live --config config/testnet.yaml --log-file /app/proof/tradebot.log --state-file /data/state.json --audit-file /data/audit.jsonl --runs-file /data/runs.jsonl --trace-file /data/trace.jsonl --stop-file /data/stop.request"
+
+# NEVER, and this is the one setting here worth arguing about. Exit code 1
+# from this bot means it halted itself - a daily loss budget spent, a
+# drawdown stop hit, a broker it could not agree with. Restarting it is a
+# host overruling the kill switch, and ON_FAILURE would do exactly that in a
+# loop. A halt is meant to need a person: `tradebot --live --resume`.
+restartPolicyType = "NEVER"

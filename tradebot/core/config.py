@@ -32,7 +32,7 @@ import copy
 import os
 import re
 from collections.abc import Mapping, MutableMapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, is_dataclass
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -236,6 +236,29 @@ class BotConfig:
     instrument: InstrumentSpec
     starting_equity: Decimal
     source: str = "<defaults>"
+
+    def secret_values(self) -> list[str]:
+        """Every credential in this config, revealed, for a log redactor.
+
+        Walked rather than listed by hand, so a new venue's settings are
+        covered on the day they are added and not on the day somebody
+        remembers this method exists.
+
+        The one legitimate bulk `reveal`: the caller's whole job is to stop
+        these strings reaching a log. See `tradebot.utils.logger.hide_secrets`.
+        """
+        found: list[str] = []
+
+        def walk(obj: Any) -> None:
+            if isinstance(obj, Secret):
+                if obj.reveal():
+                    found.append(obj.reveal())
+            elif is_dataclass(obj) and not isinstance(obj, type):
+                for spec in fields(obj):
+                    walk(getattr(obj, spec.name))
+
+        walk(self)
+        return found
 
     @property
     def venue(self) -> GrvtSettings | HyperliquidSettings:

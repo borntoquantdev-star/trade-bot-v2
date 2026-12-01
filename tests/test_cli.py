@@ -7,13 +7,14 @@ do anything.
 
 import json
 import logging
+import signal
 import threading
 from pathlib import Path
 
 import pytest
 
 from tradebot.brokers.paper import PaperBroker, fixed_price
-from tradebot.cli.main import _doctor, build_parser, main
+from tradebot.cli.main import _doctor, _stop_politely_on_sigterm, build_parser, main
 from tradebot.core.config import load_config
 from tradebot.core.engine import Engine
 from tradebot.money import D
@@ -458,3 +459,55 @@ def test_a_config_one_folder_off_says_where_to_run_from(tmp_path, monkeypatch, c
     bot = Path(__file__).resolve().parents[1]
     assert "config file not found" in out
     assert str(bot) in out and "cd " in out
+
+
+# --- SIGTERM, which is how a host asks ----------------------------------------
+
+
+class _AskableEngine:
+    """Only what the SIGTERM handler is allowed to touch."""
+
+    def __init__(self):
+        self.asked = False
+
+    def ask_to_stop(self):
+        self.asked = True
+
+
+def test_a_sigterm_asks_the_engine_to_stop():
+    engine = _AskableEngine()
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        assert _stop_politely_on_sigterm(engine, logging.getLogger("test")) is True
+        signal.raise_signal(signal.SIGTERM)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert engine.asked is True
+
+
+def test_a_sigterm_run_ends_cleanly_and_closes_its_line_in_the_run_log(tmp_path, config_file):
+    # The whole reason the handler exists: without it the process dies here
+    # and runs.jsonl keeps a run that never ended.
+    previous = signal.getsignal(signal.SIGTERM)
+    term = threading.Timer(0.4, lambda: signal.raise_signal(signal.SIGTERM))
+    term.start()
+    try:
+        code = main(
+            [
+                "--config",
+                config_file(TESTNET_CONFIG),
+                "--dry-run",
+                "--strategy",
+                "random",
+                *paths(tmp_path),
+            ]
+        )
+    finally:
+        term.cancel()
+        signal.signal(signal.SIGTERM, previous)
+    assert code == 0
+    rows = [
+        json.loads(line)
+        for line in (tmp_path / "runs.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert rows[-1]["reason"].startswith("stopped from the board")

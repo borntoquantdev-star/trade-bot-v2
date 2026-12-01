@@ -33,6 +33,7 @@ import argparse
 import inspect
 import json
 import logging
+import signal
 import sys
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
@@ -51,7 +52,7 @@ from ..data.fetch import download
 from ..data.store import DEFAULT_ROOT, CandleStore
 from ..money import D
 from ..strategies import STRATEGIES, UnknownStrategy, build_strategy, describe_strategies
-from ..utils.logger import setup_logger
+from ..utils.logger import hide_secrets, setup_logger
 from .check import clearance as check_clearance
 from .check import run_check
 from .check import write as write_check
@@ -287,6 +288,37 @@ def _make_broker(
     return build_live_broker(config, log)
 
 
+def _stop_politely_on_sigterm(engine: Engine, log: logging.Logger) -> bool:
+    """Make SIGTERM end the run the way the stop button does.
+
+    A host that redeploys or scales down - Railway, systemd, `docker stop` -
+    sends SIGTERM and kills the process a few seconds later. Python's default
+    for SIGTERM is to die at once, so no `finally` runs: the run is never
+    marked finished in the run log, and a position the bot is holding is left
+    with nothing on disk to say it exists. Asking the engine to stop instead
+    lets the tick finish, saves the state, and closes the run's line.
+
+    The handler only sets a flag. It does not log: a signal arrives at an
+    arbitrary point, and a handler that logs while the logging lock is
+    already held by the interrupted code deadlocks the process it was
+    supposed to be shutting down cleanly.
+
+    Returns whether the handler could be installed.
+    """
+
+    def handler(_signum: int, _frame: Any) -> None:
+        engine.ask_to_stop()
+
+    try:
+        signal.signal(signal.SIGTERM, handler)
+    except (ValueError, OSError, AttributeError):
+        # Not the main thread, or a platform without SIGTERM. Worth saying
+        # out loud: on this process a redeploy is a kill, not a stop.
+        log.warning("no SIGTERM handler installed - a shutdown will not be graceful")
+        return False
+    return True
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
@@ -304,6 +336,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     config = _load(args, log)
     if config is None:
         return 2
+
+    # Before a broker exists, so the SDK has no chance to log a key before
+    # the redactor is watching. Keyless runs (--dry-run) install an empty one.
+    hide_secrets(config.secret_values())
 
     if args.check:
         # Before the broker too: the check never connects. Its paper layer
@@ -422,6 +458,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             iterations=args.iterations,
         ),
     )
+    _stop_politely_on_sigterm(engine, log)
+
     reason = "stopped"
     try:
         code = engine.run(max_iterations=args.iterations)

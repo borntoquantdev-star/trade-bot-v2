@@ -435,3 +435,30 @@ def test_a_value_with_an_equals_sign_in_it_survives(tmp_path, monkeypatch):
     (tmp_path / ".env").write_text("SECRET=abc==\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     assert read_env_file(None) == {"SECRET": "abc=="}
+
+
+# --- the list a log redactor needs ------------------------------------------
+
+
+def test_secret_values_finds_every_credential_in_the_config():
+    config = load_config(
+        data={
+            "exchange": "grvt",
+            "grvt": {
+                "api_key": "an-api-key-long-enough",
+                "private_key": "a-private-key-long-enough",
+                "trading_account_id": "1234567890",
+            },
+        },
+        env={},
+    )
+    found = config.secret_values()
+    assert "an-api-key-long-enough" in found
+    assert "a-private-key-long-enough" in found
+    assert "1234567890" in found
+
+
+def test_secret_values_skips_the_fields_that_were_left_empty():
+    # An empty Secret is not a secret, and "" would match every line.
+    config = load_config(data={"exchange": "grvt"}, env={})
+    assert config.secret_values() == []

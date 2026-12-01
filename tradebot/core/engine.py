@@ -206,6 +206,9 @@ class Engine:
         # process would leave a position for nobody to look after.
         self.stop_path = Path(stop_path) if stop_path else None
         self.stopped_on_request = False
+        # The same request, arriving from inside this process rather than as
+        # a file: see `ask_to_stop`.
+        self._stop_asked = False
         self._trace = Trace(enabled=False)
         # The market this tick was decided on, kept only so `_record` can
         # ask the strategy what it was looking at (see `_view`).
@@ -476,7 +479,25 @@ class Engine:
             self.strategy.cleanup()
             self.state.save(self.state_path)
 
+    def ask_to_stop(self) -> None:
+        """Ask the loop to end once the tick it is on is finished.
+
+        The same polite stop as the stop file, for a caller already inside
+        this process - a SIGTERM handler, above all. It is a flag and not a
+        write to `stop_path` because a handler runs at an arbitrary point in
+        the program: the disk may be full or read only exactly when the host
+        is taking the container away, and a handler has nowhere to report
+        that it failed. Setting a bool cannot fail.
+
+        Safe to call more than once, and from a signal handler.
+        """
+        self._stop_asked = True
+
     def _stop_requested(self) -> bool:
+        if self._stop_asked:
+            self.stopped_on_request = True
+            self.log.info("asked to stop from inside the process - ending the run")
+            return True
         if self.stop_path is None or not self.stop_path.exists():
             return False
         self.stop_path.unlink(missing_ok=True)
@@ -487,17 +508,21 @@ class Engine:
     def _nap(self, interval: float, sleeper: Sleeper) -> None:
         """Sleep between ticks, waking early if a stop is requested.
 
-        Without a stop file this is one plain sleep.  With one it sleeps in
-        short steps, so a stop button pressed a minute before the next tick
-        does not take a minute to answer.
+        With nothing that could ask for a stop this is one plain sleep.
+        With a stop file - or once something has asked in process - it sleeps
+        in short steps, so a stop button pressed a minute before the next
+        tick does not take a minute to answer, and a SIGTERM does not spend
+        the host's whole grace period asleep.
         """
-        if self.stop_path is None:
+        if self.stop_path is None and not self._stop_asked:
             sleeper(interval)
             return
         step = 0.5
         left = float(interval)
         while left > 0:
-            if self.stop_path.exists():
+            if self._stop_asked:
+                return
+            if self.stop_path is not None and self.stop_path.exists():
                 return
             sleeper(min(step, left))
             left -= step
