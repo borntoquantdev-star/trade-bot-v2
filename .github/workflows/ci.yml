@@ -2,7 +2,12 @@ name: checks
 
 on:
   push:
-    branches: [main]
+    # night/** as well as main, and not for convenience: the branch the work
+    # actually happens on went three weeks without a single check run,
+    # because a push to it matched neither trigger. Nobody noticed, because
+    # nothing goes red when nothing runs. A gate no commit passes through is
+    # not a gate.
+    branches: [main, "night/**"]
   pull_request:
 
 jobs:
