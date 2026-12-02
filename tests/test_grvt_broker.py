@@ -7,7 +7,7 @@ these tests fail before anything reaches an exchange.
 
 import pytest
 
-from tradebot.brokers.base import BrokerError
+from tradebot.brokers.base import BrokerAuthError, BrokerError
 from tradebot.brokers.grvt import (
     DEFAULT_MIN_NOTIONAL,
     GrvtBroker,
@@ -437,3 +437,49 @@ def test_a_reply_without_the_echo_leaves_the_exit_id_empty_rather_than_failing()
     receipt = broker().close_position(SYMBOL)
     assert receipt is not None
     assert receipt.venue_client_order_id == ""
+
+
+def test_connect_refuses_a_session_the_exchange_never_granted(monkeypatch):
+    """The SDK logs in during construction and says nothing when it fails.
+
+    A refused login leaves its ``_cookie`` as ``None`` and raises nothing;
+    public endpoints keep answering, so the object looks healthy.  Trusting
+    that is how a bot reaches its trading loop with no session and logs in
+    again on every single call - the traffic that gets a key throttled.
+    """
+    import pysdk.grvt_ccxt as sdk
+
+    class NoCookie:
+        _cookie = None
+
+        def __init__(self, *_args, **_kwargs):
+            self.markets = {}
+
+    monkeypatch.setattr(sdk, "GrvtCcxt", NoCookie)
+    config = load_config(
+        data={"grvt": {"api_key": "k", "private_key": "p", "trading_account_id": "a"}}, env={}
+    )
+    instance = GrvtBroker(config.grvt, fallback_instrument=FALLBACK)
+    with pytest.raises(BrokerAuthError) as caught:
+        instance.connect()
+    assert "no session cookie" in str(caught.value)
+    assert "--doctor --live" in str(caught.value), "the message must say how to check the key"
+    assert instance.client is None, "a broker with no session must not look connected"
+
+
+def test_connect_accepts_a_session_the_exchange_granted(monkeypatch):
+    import pysdk.grvt_ccxt as sdk
+
+    class WithCookie:
+        _cookie = {"gravity": "x", "expires": 9e9, "X-Grvt-Account-Id": "1"}
+
+        def __init__(self, *_args, **_kwargs):
+            self.markets = {}
+
+    monkeypatch.setattr(sdk, "GrvtCcxt", WithCookie)
+    config = load_config(
+        data={"grvt": {"api_key": "k", "private_key": "p", "trading_account_id": "a"}}, env={}
+    )
+    instance = GrvtBroker(config.grvt, fallback_instrument=FALLBACK)
+    instance.connect()
+    assert instance.client is not None

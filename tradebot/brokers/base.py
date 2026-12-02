@@ -26,6 +26,19 @@ class BrokerError(RuntimeError):
     """The exchange refused, or answered in a way we refuse to guess about."""
 
 
+class BrokerAuthError(BrokerError):
+    """The exchange would not accept our credentials.
+
+    Kept apart from ``BrokerError`` because the two deserve opposite
+    treatment.  A failed read is worth retrying: the next tick may well
+    succeed.  A refused login is not, and retrying it is actively harmful -
+    repeated logins are what get an account rate-limited, after which the
+    same key is refused even from a machine that worked a minute earlier.
+    So the engine halts on this one instead of counting it towards
+    ``max_consecutive_errors``.
+    """
+
+
 @dataclass(frozen=True)
 class OrderReceipt:
     """Proof that an order reached (or did not reach) the exchange.

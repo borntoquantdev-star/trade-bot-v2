@@ -31,7 +31,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from ..brokers.base import Broker, BrokerError, OrderReceipt
+from ..brokers.base import Broker, BrokerAuthError, BrokerError, OrderReceipt
 from ..money import ZERO, D
 from ..risk import Decision, explain, risk_gate, trading_day
 from ..strategies.base import MarketView, Strategy
@@ -307,6 +307,20 @@ class Engine:
                 price = self.broker.fetch_mark_price(symbol)
                 equity = self.broker.fetch_equity()
                 positions = dict(self.broker.fetch_positions())
+            except BrokerAuthError as exc:
+                # Not a flaky read: the exchange will not accept us at all.
+                # Halt on the first one.  Trying again four more times is how
+                # a key gets throttled, and a throttled key fails everywhere.
+                self.halt(f"the exchange refused our credentials: {exc}")
+                return self._record(
+                    TickResult(
+                        at=now,
+                        price=ZERO,
+                        equity=ZERO,
+                        symbol=symbol,
+                        error=f"authentication refused: {exc}",
+                    )
+                )
             except BrokerError as exc:
                 return self._record(
                     TickResult(

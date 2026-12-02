@@ -31,7 +31,7 @@ from ..intervals import INTERVAL_MS
 from ..intervals import INTERVALS as SHARED_INTERVALS
 from ..money import ZERO, D
 from ..types import Candle, InstrumentSpec, Position, Side, SizedOrder
-from .base import BrokerError, OrderReceipt, require_positive
+from .base import BrokerAuthError, BrokerError, OrderReceipt, require_positive
 
 #: Default minimum order value when the venue does not publish one.
 DEFAULT_MIN_NOTIONAL = D(500)
@@ -377,6 +377,24 @@ class GrvtBroker:
             raise BrokerError(
                 f"could not open a GRVT session on {self.settings.env}: {exc}"
             ) from exc
+        # The SDK's constructor logs in, but a refused login leaves it with no
+        # cookie and raises nothing: public endpoints keep working, so the
+        # object looks healthy.  Saying "connected" here without checking is
+        # how a bot ends up in its trading loop with no session, re-logging in
+        # on every single call - the exact traffic that gets a key throttled.
+        if getattr(self.client, "_cookie", None) is None:
+            self.client = None
+            raise BrokerAuthError(
+                f"GRVT issued no session cookie for this key on {self.settings.env}, "
+                "so the login was refused. The bot stops here rather than retrying, "
+                "because repeated logins are what get an account rate-limited - and a "
+                "throttled key is then refused even from a machine that worked minutes "
+                "earlier. Check in this order: (1) run `tradebot --doctor --live --config "
+                "<this same file>` on your own machine; if it reads your equity, the key "
+                "itself is fine. (2) See whether the key restricts the IPs it may be used "
+                "from, which would exclude a hosted bot. (3) If something has been logging "
+                "in in a loop, wait several minutes of complete quiet before trying again."
+            )
         self.log.info("connected to GRVT (%s)", self.settings.env)
 
     def _require_client(self) -> Any:

@@ -10,7 +10,7 @@ from decimal import Decimal
 
 import pytest
 
-from tradebot.brokers.base import BrokerError
+from tradebot.brokers.base import BrokerAuthError, BrokerError
 from tradebot.brokers.paper import PaperBroker, fixed_price, price_series, random_walk
 from tradebot.core.config import load_config
 from tradebot.core.engine import Engine, EngineState, TickResult
@@ -201,6 +201,27 @@ def test_a_broker_read_failure_is_recorded(tmp_path):
     broker._price = boom
     result = engine.tick()
     assert "broker read failed" in result.error
+
+
+def test_a_refused_login_halts_on_the_first_one(tmp_path):
+    """A read may be flaky; credentials are not.
+
+    The engine must not spend ``max_consecutive_errors`` ticks re-asking an
+    exchange that has already said no.  Those retries are what get a key
+    rate-limited, and once it is, the same key fails from everywhere - so the
+    retries cost the one thing they were meant to protect.
+    """
+    engine, broker, _ = make_engine(tmp_path)
+    engine.max_consecutive_errors = 5
+
+    def refused(_symbol):
+        raise BrokerAuthError("no session cookie was issued")
+
+    broker._price = refused
+    result = engine.tick()
+    assert "authentication refused" in result.error
+    assert engine.state.halted is True, "one refusal is enough; do not try four more"
+    assert "refused our credentials" in (engine.state.halt_reason or "")
 
 
 def test_repeated_failures_halt_the_bot(tmp_path):
