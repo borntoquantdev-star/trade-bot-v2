@@ -439,6 +439,45 @@ def test_a_reply_without_the_echo_leaves_the_exit_id_empty_rather_than_failing()
     assert receipt.venue_client_order_id == ""
 
 
+def _sdk_that_returns(monkeypatch, cookie):
+    """Stand in for ``grvt-pysdk``, installed or not.
+
+    ``connect()`` imports the SDK lazily, so the test replaces the modules in
+    ``sys.modules`` rather than patching an attribute on a real one.  That
+    keeps these two tests runnable in the offline CI job, which installs the
+    package without its ``[grvt]`` extra on purpose - the whole file is
+    written to need no network and no SDK, and importing one here was my
+    mistake.
+    """
+    import sys
+    import types
+
+    client_module = types.ModuleType("pysdk.grvt_ccxt")
+
+    class FakeClient:
+        _cookie = cookie
+
+        def __init__(self, *_args, **_kwargs):
+            self.markets = {}
+
+    client_module.GrvtCcxt = FakeClient
+    env_module = types.ModuleType("pysdk.grvt_ccxt_env")
+    env_module.GrvtEnv = lambda value: value
+    package = types.ModuleType("pysdk")
+    package.grvt_ccxt = client_module
+    package.grvt_ccxt_env = env_module
+    monkeypatch.setitem(sys.modules, "pysdk", package)
+    monkeypatch.setitem(sys.modules, "pysdk.grvt_ccxt", client_module)
+    monkeypatch.setitem(sys.modules, "pysdk.grvt_ccxt_env", env_module)
+
+
+def _broker_without_a_client() -> GrvtBroker:
+    config = load_config(
+        data={"grvt": {"api_key": "k", "private_key": "p", "trading_account_id": "a"}}, env={}
+    )
+    return GrvtBroker(config.grvt, fallback_instrument=FALLBACK)
+
+
 def test_connect_refuses_a_session_the_exchange_never_granted(monkeypatch):
     """The SDK logs in during construction and says nothing when it fails.
 
@@ -447,19 +486,8 @@ def test_connect_refuses_a_session_the_exchange_never_granted(monkeypatch):
     that is how a bot reaches its trading loop with no session and logs in
     again on every single call - the traffic that gets a key throttled.
     """
-    import pysdk.grvt_ccxt as sdk
-
-    class NoCookie:
-        _cookie = None
-
-        def __init__(self, *_args, **_kwargs):
-            self.markets = {}
-
-    monkeypatch.setattr(sdk, "GrvtCcxt", NoCookie)
-    config = load_config(
-        data={"grvt": {"api_key": "k", "private_key": "p", "trading_account_id": "a"}}, env={}
-    )
-    instance = GrvtBroker(config.grvt, fallback_instrument=FALLBACK)
+    _sdk_that_returns(monkeypatch, None)
+    instance = _broker_without_a_client()
     with pytest.raises(BrokerAuthError) as caught:
         instance.connect()
     assert "no session cookie" in str(caught.value)
@@ -468,18 +496,7 @@ def test_connect_refuses_a_session_the_exchange_never_granted(monkeypatch):
 
 
 def test_connect_accepts_a_session_the_exchange_granted(monkeypatch):
-    import pysdk.grvt_ccxt as sdk
-
-    class WithCookie:
-        _cookie = {"gravity": "x", "expires": 9e9, "X-Grvt-Account-Id": "1"}
-
-        def __init__(self, *_args, **_kwargs):
-            self.markets = {}
-
-    monkeypatch.setattr(sdk, "GrvtCcxt", WithCookie)
-    config = load_config(
-        data={"grvt": {"api_key": "k", "private_key": "p", "trading_account_id": "a"}}, env={}
-    )
-    instance = GrvtBroker(config.grvt, fallback_instrument=FALLBACK)
+    _sdk_that_returns(monkeypatch, {"gravity": "x", "expires": 9e9, "X-Grvt-Account-Id": "1"})
+    instance = _broker_without_a_client()
     instance.connect()
     assert instance.client is not None
