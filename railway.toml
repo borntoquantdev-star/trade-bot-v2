@@ -1,5 +1,30 @@
-# How Railway runs this repository. TOML rather than railway.json only so
-# that the two decisions below can say why they were made.
+# What this repository asks Railway to do - and a warning before you trust it.
+#
+# READ THIS FIRST: Railway does not apply the two [deploy] keys below. Tested
+# on 2026-12-02 against a real project with CLI 5.30.4 and again with 5.77.1:
+# `railway up` built this Dockerfile and then ran the image's own CMD, which
+# is the demo paper config, not the startCommand written here. The service's
+# restart policy stayed at Railway's default of up to 10 retries, not NEVER.
+# `railway config migrate` does read this file, so it is not ignored
+# everywhere - but a deploy does not take its orders from it, and CLI 5.77.1
+# calls config-as-code deprecated in favour of .railway/railway.ts, with this
+# format working until 2027-01-01.
+#
+# So this file is a statement of intent that something else has to enforce.
+# Until a deploy honours it, set both on the service itself - Railway
+# dashboard, service `bot`, Settings:
+#
+#   Custom Start Command   the startCommand string below, copied exactly
+#   Restart Policy         Never
+#
+# and confirm from the running container's log that it says
+# `source config/testnet.yaml`, not `source config/demo.yaml`. /bot:host
+# walks through this and checks it.
+#
+# The restart policy is the half of this worth being loud about. Left at the
+# default, a bot that halts itself is restarted by the host - up to ten times.
+# That is not a slower version of stopping; it is the kill switch being
+# overruled by the machine it was meant to protect against.
 
 [build]
 builder = "DOCKERFILE"
