@@ -383,6 +383,6 @@ def test_the_image_pins_utc():
     somebody picked, so the image states UTC instead of hoping.
     """
     dockerfile = Path(__file__).resolve().parents[1] / "Dockerfile"
-    assert "TZ=UTC" in dockerfile.read_text(encoding="utf-8"), (
-        "the image must pin UTC; see the comment above its ENV block"
-    )
+    assert "TZ=UTC" in dockerfile.read_text(
+        encoding="utf-8"
+    ), "the image must pin UTC; see the comment above its ENV block"
