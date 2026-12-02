@@ -369,3 +369,20 @@ def test_a_damaged_report_is_a_refusal_not_a_crash(tmp_path):
     (tmp_path / "check-ping_pong.json").write_text("{not json", encoding="utf-8")
     cls = type(build_strategy("ping_pong", config()))
     assert "cannot read" in clearance("ping_pong", cls, config(), tmp_path)
+
+
+def test_the_image_pins_utc():
+    """A container that inherits the host's timezone reads cookie expiry wrong.
+
+    The GRVT SDK parses the session cookie's expiry with ``%Z``, which leaves
+    the value naive, then takes ``.timestamp()`` of it - so the expiry is read
+    in the machine's own timezone.  Measured against the real exchange on
+    2026-12-02: the cookie lasts 24 hours.  A host west of UTC therefore makes
+    it look good for about 31 hours, so the SDK stops refreshing it and the bot
+    collects 401s until it halts.  On a VPS the host's timezone is whatever
+    somebody picked, so the image states UTC instead of hoping.
+    """
+    dockerfile = Path(__file__).resolve().parents[1] / "Dockerfile"
+    assert "TZ=UTC" in dockerfile.read_text(encoding="utf-8"), (
+        "the image must pin UTC; see the comment above its ENV block"
+    )

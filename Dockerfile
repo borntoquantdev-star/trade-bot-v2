@@ -12,7 +12,17 @@
 # --- the install both stages share -----------------------------------------
 FROM python:3.11-slim AS base
 
-ENV PYTHONUNBUFFERED=1 \
+# TZ is not cosmetic here. The GRVT SDK parses the session cookie's expiry
+# with '%Z', which sets no tzinfo, then calls .timestamp() on the naive value -
+# so the expiry is read in whatever timezone the machine happens to be set to.
+# Measured 2026-12-02: GRVT issues a 24-hour cookie. On a UTC+7 machine the SDK
+# therefore sees 17 hours and refreshes early, which is harmless; on a machine
+# west of UTC it sees ~31 hours, keeps using the cookie after it has really
+# expired, and never refreshes - the bot then collects 401s until it halts.
+# Pinning UTC makes the arithmetic right regardless of the host, which matters
+# on a VPS, where the host's timezone is whatever the person picked.
+ENV TZ=UTC \
+    PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
