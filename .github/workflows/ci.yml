@@ -9,6 +9,11 @@ on:
     # not a gate.
     branches: [main, "night/**"]
   pull_request:
+  # A run you can start by hand. Without it, the only way to ask whether
+  # checks run at all is to make a commit, which answers a different
+  # question: a push that produces nothing cannot tell you whether the
+  # trigger missed or whether nothing was listening.
+  workflow_dispatch:
 
 jobs:
   offline:
