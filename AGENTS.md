@@ -68,13 +68,24 @@ layers may import an outer one.
    gives the tracer slot up to anything else that wants it, keeps a ceiling
    on what it stores, and goes away entirely with `--no-trace`. A bot whose
    behaviour depended on whether it was being watched would be worth less
-   than one nobody could watch.
-10. **The default test run is offline.** `pytest` must pass with no network,
+   than one nobody could watch. The audit trail is recording too: a write
+   that fails is a warning and the tick carries on. Both files have a
+   ceiling - `TRACE_ROTATE_BYTES`, `AUDIT_ROTATE_BYTES` - because a hosted
+   bot writes to a volume it is able to fill, and a full disk is the point
+   at which recording stops being free.
+10. **The state file is not recording, and does not get the same treatment.**
+   `state.json` is how a halt outlives the process: the kill switch has
+   teeth tomorrow only because the next run reads it. So `_save_state`
+   reports failure, `run` proves the file writes before sending an order and
+   ends the run if it ever stops writing, and `halt` never turns a full disk
+   into a traceback. Warn-and-carry-on here would mean a bot trading with no
+   way to stop itself.
+11. **The default test run is offline.** `pytest` must pass with no network,
     no credentials and no exchange SDK installed. Anything that sends a real
     order is marked `@pytest.mark.integration` and needs `--run-integration`.
-11. **Live trading needs an explicit flag.** `grvt.env: prod` or
+12. **Live trading needs an explicit flag.** `grvt.env: prod` or
     `hyperliquid.network: mainnet` without `--live` must refuse to run.
-12. **The two Hyperliquid identities stay apart.** `account_address` is the
+13. **The two Hyperliquid identities stay apart.** `account_address` is the
     master account and is what every query uses; `api_wallet_key` only signs.
     Querying with the agent address returns an empty state with no error, so
     the config validates the address shape and refuses a key in that field.

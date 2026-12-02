@@ -864,3 +864,76 @@ def test_a_stop_asked_for_mid_tick_still_saves_the_state(tmp_path):
     assert engine.run(max_iterations=10, sleeper=lambda _s: None) == 0
     assert engine.ticks == 0
     assert engine.state_path.exists()
+
+
+# --- bounded files, and a state file that will not write ---------------------
+#
+# Both come from the same place: a bot hosted on a volume rather than on the
+# machine of the person who wrote it.  The trail grew without end, so the disk
+# filled; and the file that carries a halt was written with no guard at all,
+# so a full disk turned a halt into a traceback and left the position behind.
+
+
+def _unwritable(tmp_path):
+    """A path that cannot be created, because its parent is a file."""
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("", encoding="utf-8")
+    return blocker / "state.json"
+
+
+def test_the_audit_trail_rolls_over_once_it_gets_big(tmp_path, monkeypatch):
+    monkeypatch.setattr("tradebot.core.engine.AUDIT_ROTATE_BYTES", 200)
+    engine, _, _ = make_engine(tmp_path, strategy=ScriptedStrategy(side=None))
+    for _ in range(12):
+        engine.tick()
+    rolled = tmp_path / "audit.jsonl.1"
+    assert rolled.exists(), "the trail should have been rolled over"
+    # Two generations and no more.  The oldest rows are dropped, and that is
+    # the deal being struck: a trail with a ceiling, instead of a trail that
+    # eventually takes the disk the halt has to be written to.
+    assert not (tmp_path / "audit.jsonl.2").exists()
+    total = engine.audit_path.stat().st_size + rolled.stat().st_size
+    assert total < 4 * 200, f"the trail is not bounded: {total} bytes after 12 ticks"
+    # The newest row is in the live file, which is where a reader starts.
+    last = engine.audit_path.read_text(encoding="utf-8").splitlines()[-1]
+    assert json.loads(last)["symbol"] == SYMBOL
+
+
+def test_the_first_audit_row_of_a_run_has_nothing_to_roll(tmp_path, monkeypatch):
+    monkeypatch.setattr("tradebot.core.engine.AUDIT_ROTATE_BYTES", 200)
+    engine, _, _ = make_engine(tmp_path, strategy=ScriptedStrategy(side=None))
+    engine.tick()
+    assert not (tmp_path / "audit.jsonl.1").exists()
+    assert engine.audit_path.exists()
+
+
+def test_it_will_not_trade_when_the_state_file_cannot_be_written(tmp_path):
+    # A halt that cannot reach the disk is a kill switch with no teeth
+    # tomorrow, so the run ends before an order is ever sent.
+    engine, broker, _ = make_engine(tmp_path)
+    engine.state_path = _unwritable(tmp_path)
+    assert engine.run(max_iterations=5, sleeper=lambda _s: None) == 1
+    assert engine.ticks == 0
+    assert broker.fetch_positions() == {}
+
+
+def test_a_state_file_that_stops_being_writable_ends_the_run(tmp_path):
+    engine, _, _ = make_engine(tmp_path, strategy=ScriptedStrategy(side=None))
+    bad = _unwritable(tmp_path)
+
+    def break_the_disk(_seconds):
+        engine.state_path = bad
+
+    # The first tick runs and is saved; the disk goes away while it naps.
+    assert engine.run(max_iterations=5, sleeper=break_the_disk) == 1
+    assert engine.ticks == 2
+
+
+def test_halting_does_not_raise_when_the_state_file_cannot_be_written(tmp_path):
+    # The halt still happens in memory and still says why.  What it must not
+    # do is come out as a traceback on the way to the disk.
+    engine, _, _ = make_engine(tmp_path)
+    engine.state_path = _unwritable(tmp_path)
+    engine.halt("DAILY_LOSS_LIMIT: out of budget")
+    assert engine.state.halted is True
+    assert engine.state.halt_reason == "DAILY_LOSS_LIMIT: out of budget"

@@ -47,6 +47,15 @@ Sleeper = Callable[[float], None]
 #: file without limit; the board only ever looks at recent ticks anyway.
 TRACE_ROTATE_BYTES = 64 * 1024 * 1024
 
+#: When the audit trail is rolled over to ``audit.jsonl.1``.  A row a tick is
+#: about a kilobyte, so a bot left running writes tens of thousands of them a
+#: day.  Unbounded that is a disk filling up, and a full disk is how a bot
+#: loses the ability to write the halt it has just given itself: of the files
+#: under the state directory this is the one that grows without end and is
+#: not the bot's own memory.  Two generations still hold far more than a
+#: review or the board ever reads.
+AUDIT_ROTATE_BYTES = 32 * 1024 * 1024
+
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -241,7 +250,7 @@ class Engine:
         self.state.strategy_module = type(self.strategy).__module__
         self.state.broker_module = type(self.broker).__module__
         self._lift_daily_halt(trading_day(self.clock()))
-        self.state.save(self.state_path)
+        self._save_state()
         if self.state.halted:
             self.log.error(
                 "state file says trading is HALTED: %s. Once you know why, clear it "
@@ -427,7 +436,7 @@ class Engine:
             # out but the order did reach the book) is covered by the exchange,
             # which holds the same client_order_id and will refuse the duplicate.
             self.state.sent_order_ids.append(decision.client_order_id)
-            self.state.save(self.state_path)
+            self._save_state()
             self.strategy.on_order_placed(result.receipt)
             return self._record(result)
 
@@ -445,6 +454,13 @@ class Engine:
         """
         interval = self.config.trading.loop_interval
         iteration = 0
+        # Prove the state file writes before a single order is sent.  The
+        # cheapest proof is to write it rather than to measure free space:
+        # a volume that is full, read only, or never mounted where the host
+        # promised all fail here, and all fail the same way.
+        if not self._save_state():
+            self.log.critical("not trading: the state file could not be written")
+            return 1
         # A request left over from a run that ended before it was read is
         # not a request to this run.
         if self.stop_path is not None:
@@ -465,9 +481,15 @@ class Engine:
                     else:
                         self._consecutive_errors = 0
 
-                self.state.save(self.state_path)
+                saved = self._save_state()
                 if self.state.halted:
                     self.log.error("halted - stopping the loop")
+                    return 1
+                if not saved:
+                    self.log.critical(
+                        "stopping: the state file cannot be written, so a halt would "
+                        "not survive a restart"
+                    )
                     return 1
                 if max_iterations is None or iteration < max_iterations:
                     self._nap(interval, sleeper)
@@ -477,7 +499,7 @@ class Engine:
             return 0
         finally:
             self.strategy.cleanup()
-            self.state.save(self.state_path)
+            self._save_state()
 
     def ask_to_stop(self) -> None:
         """Ask the loop to end once the tick it is on is finished.
@@ -568,6 +590,25 @@ class Engine:
 
     # --- helpers ---------------------------------------------------------
 
+    def _save_state(self) -> bool:
+        """Write the state file, and say whether it was written.
+
+        A state file that will not write is not a recording problem, so the
+        warn-and-carry-on that the audit trail gets would be the wrong answer
+        here.  This file is how a halt outlives the process: the kill switch
+        has teeth tomorrow only because the next run reads it.  A bot that
+        cannot write it can still trade, and that is the trap - it would
+        trade with no way to stop itself, and the halt it eventually gave
+        itself would leave with the container.  So the caller is told, and
+        stops while stopping still works.
+        """
+        try:
+            self.state.save(self.state_path)
+        except OSError as exc:
+            self.log.critical("could not write the state file: %s", exc)
+            return False
+        return True
+
     def halt(self, reason: str) -> None:
         """Stop trading until a human clears the state file."""
         if not self.state.halted:
@@ -575,14 +616,14 @@ class Engine:
         self.state.halted = True
         self.state.halt_reason = reason
         self.state.halt_day = trading_day(self.clock())
-        self.state.save(self.state_path)
+        self._save_state()
 
     def resume(self) -> None:
         """Clear a halt (used by ``tradebot --resume``)."""
         self.state.halted = False
         self.state.halt_reason = ""
         self.state.halt_day = ""
-        self.state.save(self.state_path)
+        self._save_state()
 
     def _lift_daily_halt(self, today: str) -> None:
         """Lift a daily-loss halt once its day is over.
@@ -751,6 +792,14 @@ class Engine:
                 row["traced"] = True
         try:
             self.audit_path.parent.mkdir(parents=True, exist_ok=True)
+            if self.audit_path.stat().st_size > AUDIT_ROTATE_BYTES:
+                rolled = self.audit_path.with_name(self.audit_path.name + ".1")
+                self.audit_path.replace(rolled)
+        except FileNotFoundError:
+            pass  # the first row of this file: there is nothing to roll yet
+        except OSError as exc:  # never let logging break trading
+            self.log.warning("could not roll the audit trail: %s", exc)
+        try:
             with self.audit_path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(row, ensure_ascii=False) + "\n")
         except OSError as exc:  # never let logging break trading
@@ -780,6 +829,7 @@ class Engine:
 
 
 __all__ = [
+    "AUDIT_ROTATE_BYTES",
     "TRACE_ROTATE_BYTES",
     "Clock",
     "Engine",
