@@ -112,8 +112,7 @@ mod tests {
             }
             let text = std::fs::read_to_string(&path).expect("file is readable");
             for (number, line) in text.lines().enumerate() {
-                if line.contains("ehttp::Request::get(") || line.contains("ehttp::Request::post(")
-                {
+                if line.contains("ehttp::Request::get(") || line.contains("ehttp::Request::post(") {
                     offenders.push(format!("{}:{}", path.display(), number + 1));
                 }
             }

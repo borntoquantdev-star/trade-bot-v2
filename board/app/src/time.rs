@@ -279,6 +279,22 @@ pub fn date(iso: &str) -> String {
 ///
 /// `None` only if the platform will not say, in which case the board simply
 /// shows no wall clock.
+/// A span of seconds in the roughest unit that still says something:
+/// "18 วัน" for a store pinned a fortnight ago, "7 นาที" for one that is
+/// merely late. Rough on purpose - this is a warning, not a stopwatch.
+pub fn how_long(seconds: f64) -> String {
+    let total = seconds.max(0.0) as u64;
+    if total >= 86_400 {
+        format!("{} วัน", total / 86_400)
+    } else if total >= 3_600 {
+        format!("{} ชม.", total / 3_600)
+    } else if total >= 60 {
+        format!("{} นาที", total / 60)
+    } else {
+        format!("{total} วินาที")
+    }
+}
+
 pub fn now_unix() -> Option<f64> {
     #[cfg(target_arch = "wasm32")]
     {

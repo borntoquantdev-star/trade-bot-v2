@@ -73,6 +73,17 @@ pub enum Load {
 /// That is the whole of "why is the chart behind the exchange's own".
 const REFRESH: f64 = 10.0;
 
+/// How far behind the newest stored bar may fall, in bar widths, before the
+/// board stops treating the store as a view of the market and asks the
+/// exchange instead.
+///
+/// A bar or two behind is ordinary: the store gains a bar only when the bot
+/// downloads again. Ten widths is not ordinary - it is a store nobody is
+/// filling, which on 3 December 2026 was a `1m` file pinned at 15 November
+/// for the image's `--check` while the market traded eleven thousand dollars
+/// lower.
+const STALE_WIDTHS: f64 = 10.0;
+
 pub struct History {
     pub rows: Vec<Candle>,
     pub status: Load,
@@ -222,8 +233,10 @@ impl History {
     /// Take whatever the server sent back. Call once per frame.
     ///
     /// An empty store is not the end of the road: the public feed is asked
-    /// next, so a student with no API key still gets a real chart.
-    pub fn poll(&mut self) -> bool {
+    /// next, so a student with no API key still gets a real chart. Neither is
+    /// a store that stopped being filled - `now` (unix seconds) is what tells
+    /// the two apart from a store that is simply a bar behind.
+    pub fn poll(&mut self, now: Option<f64>) -> bool {
         let mut changed = false;
         let mut fall_back = false;
         while let Ok(result) = self.rx.try_recv() {
@@ -244,6 +257,9 @@ impl History {
                         self.rows = fetched.rows;
                         self.source = Some(fetched.source);
                         self.status = Load::Ready;
+                        if fetched.source == Source::Store && !self.fell_back && self.stale(now) {
+                            fall_back = true;
+                        }
                     }
                 }
                 Err(err) => {
@@ -259,20 +275,70 @@ impl History {
         changed
     }
 
+    /// How long ago the newest bar on screen should have closed, in seconds.
+    ///
+    /// `None` when it cannot be told: fewer than two bars, an unparsable
+    /// time, or no clock. Negative while the newest bar is still forming.
+    pub fn behind(&self, now: Option<f64>) -> Option<f64> {
+        let now = now?;
+        let opens: Vec<f64> = self
+            .rows
+            .iter()
+            .map(|row| crate::time::unix_of(&row.at))
+            .collect::<Option<Vec<f64>>>()?;
+        if opens.len() < 2 {
+            return None;
+        }
+        let width = opens[opens.len() - 1] - opens[opens.len() - 2];
+        Some(now - (opens[opens.len() - 1] + width))
+    }
+
+    /// Is the store so far behind that it is no longer the market?
+    pub fn stale(&self, now: Option<f64>) -> bool {
+        let Some(behind) = self.behind(now) else {
+            return false;
+        };
+        let Some(width) = self.width() else {
+            return false;
+        };
+        behind > width * STALE_WIDTHS
+    }
+
+    /// One bar's length in seconds, by the bars' own spacing.
+    fn width(&self) -> Option<f64> {
+        let n = self.rows.len();
+        if n < 2 {
+            return None;
+        }
+        let last = crate::time::unix_of(&self.rows[n - 1].at)?;
+        let before = crate::time::unix_of(&self.rows[n - 2].at)?;
+        Some(last - before)
+    }
+
     /// The bars to draw, with the live price folded into the newest one.
     ///
     /// The store only gains a bar when the bot downloads again, so without
     /// this the right-hand edge of the chart would sit still while the market
     /// moved - the one thing a live chart must not do.
-    pub fn with_live(&self, live: Option<f64>) -> Vec<Candle> {
+    ///
+    /// **Only into a bar the market is still trading.** Folding today's price
+    /// into a bar that closed is not a late update, it is one candle drawn
+    /// across everything that happened in between: on 3 December 2026 a store
+    /// pinned at 15 November turned a 64,690 bar into a single stroke down to
+    /// 53,426, a move nobody traded in that minute. When the newest bar has
+    /// closed the price is left to the dashed rule, which is honest about
+    /// being a price and not a bar.
+    pub fn with_live(&self, live: Option<f64>, now: Option<f64>) -> Vec<Candle> {
         let mut rows = self.rows.clone();
-        if let (Some(price), Some(last)) = (live, rows.last_mut()) {
-            if price.is_finite() {
-                last.close = price;
-                last.high = last.high.max(price);
-                last.low = last.low.min(price);
-                last.forming = true;
-            }
+        let (Some(price), Some(now), Some(newest)) = (live, now, rows.len().checked_sub(1)) else {
+            return rows;
+        };
+        if price.is_finite() && bar_of(&rows, now) == Some(newest) {
+            let last = &mut rows[newest];
+            last.close = price;
+            last.high = last.high.max(price);
+            last.low = last.low.min(price);
+            last.forming = true;
         }
         rows
     }
@@ -618,6 +684,23 @@ mod tests {
         }
     }
 
+    /// Two bars a minute apart, so the newest one has a window to be in.
+    fn minute_rows() -> Vec<Candle> {
+        vec![
+            Candle {
+                at: "2026-01-01T00:00:00+00:00".into(),
+                ..row(10.0, 11.0)
+            },
+            Candle {
+                at: "2026-01-01T00:01:00+00:00".into(),
+                ..row(11.0, 12.0)
+            },
+        ]
+    }
+
+    /// 2026-01-01T00:01:30Z - half way through the newest bar.
+    const MID_BAR: f64 = 1_767_225_690.0;
+
     #[test]
     fn the_bars_are_asked_for_again_so_the_chart_does_not_fall_behind() {
         let mut history = History::default();
@@ -717,8 +800,8 @@ mod tests {
     #[test]
     fn the_live_price_is_folded_into_the_newest_bar_only() {
         let mut history = History::default();
-        history.rows = vec![row(10.0, 11.0), row(11.0, 12.0)];
-        let drawn = history.with_live(Some(15.0));
+        history.rows = minute_rows();
+        let drawn = history.with_live(Some(15.0), Some(MID_BAR));
         assert_eq!(drawn.len(), 2);
         assert_eq!(drawn[0].close, 11.0, "แท่งเก่าต้องไม่ถูกแตะ");
         assert_eq!(drawn[1].close, 15.0);
@@ -730,7 +813,7 @@ mod tests {
     fn without_a_live_price_the_bars_are_left_exactly_as_stored() {
         let mut history = History::default();
         history.rows = vec![row(10.0, 11.0)];
-        let drawn = history.with_live(None);
+        let drawn = history.with_live(None, Some(MID_BAR));
         assert_eq!(drawn[0].close, 11.0);
         assert!(!drawn[0].forming);
     }
@@ -812,7 +895,7 @@ mod tests {
                 source: Source::Live,
             }))
             .unwrap();
-        assert!(history.poll());
+        assert!(history.poll(None));
         assert_eq!(history.status, Load::Missing("ยังไม่มีไฟล์".into()));
         assert_eq!(history.source, None);
     }
@@ -829,7 +912,7 @@ mod tests {
                 source: Source::Live,
             }))
             .unwrap();
-        assert!(history.poll());
+        assert!(history.poll(None));
         assert_eq!(history.source, Some(Source::Live));
         assert_eq!(Source::Live.label(), "ตลาดสด");
         assert_eq!(Source::Store.label(), "คลังบอท");
@@ -840,5 +923,93 @@ mod tests {
         assert_eq!(fmt_price(73_280.123, 500.0), "73280.1");
         assert_eq!(fmt_price(12.3456, 4.0), "12.35");
         assert_eq!(fmt_price(0.123456, 0.01), "0.1235");
+    }
+}
+
+#[cfg(test)]
+mod stale_store_tests {
+    use super::*;
+
+    /// 15 November, the file the image's `--check` is pinned to.
+    const OLD: &str = "2026-11-16T08:10:00+00:00";
+    const OLDER: &str = "2026-11-16T08:09:00+00:00";
+
+    fn pinned() -> History {
+        let mut history = History::default();
+        history.rows = vec![
+            Candle {
+                at: OLDER.into(),
+                open: 64_690.0,
+                high: 64_695.0,
+                low: 64_689.0,
+                close: 64_690.0,
+                forming: false,
+            },
+            Candle {
+                at: OLD.into(),
+                open: 64_690.0,
+                high: 64_695.0,
+                low: 64_689.0,
+                close: 64_690.0,
+                forming: false,
+            },
+        ];
+        history
+    }
+
+    /// 3 December, 10:00 UTC, with BTC at 53,426.
+    const TODAY: f64 = 1_796_292_000.0;
+
+    #[test]
+    fn todays_price_is_not_folded_into_a_bar_that_closed_in_november() {
+        let drawn = pinned().with_live(Some(53_426.0), Some(TODAY));
+
+        let last = drawn.last().expect("the bars are still drawn");
+        assert_eq!(
+            last.low, 64_689.0,
+            "one candle must not span eleven thousand dollars"
+        );
+        assert_eq!(
+            last.close, 64_690.0,
+            "the bar closed in November and is finished"
+        );
+        assert!(!last.forming, "nothing is forming it");
+    }
+
+    #[test]
+    fn a_bar_the_market_is_still_trading_does_take_the_live_price() {
+        let mut history = pinned();
+        let at = crate::time::unix_of(OLD).expect("parses");
+        let drawn = history.with_live(Some(64_800.0), Some(at + 30.0));
+        assert_eq!(drawn.last().unwrap().close, 64_800.0);
+        assert!(drawn.last().unwrap().forming);
+
+        // And the same bar, once its minute is over, does not.
+        history.rows = drawn;
+        let after = history.with_live(Some(70_000.0), Some(at + 61.0));
+        assert_eq!(after.last().unwrap().high, 64_800.0, "the minute is over");
+    }
+
+    #[test]
+    fn a_store_nobody_fills_is_called_stale_and_a_late_one_is_not() {
+        let history = pinned();
+        let at = crate::time::unix_of(OLD).expect("parses");
+
+        assert!(
+            !history.stale(Some(at + 120.0)),
+            "two minutes behind is ordinary"
+        );
+        assert!(history.stale(Some(TODAY)), "a fortnight behind is not");
+        assert!(!history.stale(None), "without a clock, no accusation");
+    }
+
+    #[test]
+    fn how_far_behind_is_measured_from_when_the_bar_should_have_closed() {
+        let history = pinned();
+        let at = crate::time::unix_of(OLD).expect("parses");
+
+        assert_eq!(history.behind(Some(at + 60.0)), Some(0.0), "just closed");
+        assert_eq!(history.behind(Some(at + 90.0)), Some(30.0));
+        assert_eq!(history.behind(None), None);
     }
 }

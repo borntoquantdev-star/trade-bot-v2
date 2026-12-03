@@ -492,8 +492,7 @@ impl Kind {
 
 /// A POST to the control routes, with the header the server insists on.
 pub fn post(path: &str, body: &Value) -> ehttp::Request {
-    let mut request =
-        api::post(api::url(path), serde_json::to_vec(body).unwrap_or_default());
+    let mut request = api::post(api::url(path), serde_json::to_vec(body).unwrap_or_default());
     // `Request::post` says the body is plain text; it is JSON.
     request.headers = ehttp::Headers::new(&[
         ("Accept", "*/*"),
@@ -771,12 +770,9 @@ impl Control {
         }
         self.flight = Some(now);
         let tx = self.tx.clone();
-        ehttp::fetch(
-            api::get(api::url("/api/control")),
-            move |result| {
-                let _ = tx.send(Got::Status(answer(result)));
-            },
-        );
+        ehttp::fetch(api::get(api::url("/api/control")), move |result| {
+            let _ = tx.send(Got::Status(answer(result)));
+        });
     }
 
     fn drain(&mut self, now: f64) {

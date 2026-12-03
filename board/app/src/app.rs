@@ -623,7 +623,7 @@ impl eframe::App for Board {
         }
         self.feed.poll(now);
         self.remember(now);
-        self.history.poll();
+        self.history.poll(crate::time::now_unix());
         // Asked for again on a clock rather than once at start-up.
         let instrument = self.feed.instrument.clone();
         self.history.tick(now, &instrument, self.timeframe, 400);
@@ -1512,7 +1512,11 @@ impl Board {
                 .as_ref()
                 .and_then(|t| t.last().or_else(|| t.mark()))
         };
-        let all = self.history.with_live(live);
+        // Wall-clock seconds, not egui's frame time: it decides whether the
+        // newest bar is still trading, and a bar that closed does not take
+        // today's price.
+        let wall = crate::time::now_unix();
+        let all = self.history.with_live(live, wall);
         let total = all.len();
         let (start, end) = self.candle_zoom.window(total);
         let bars = all[start..end].to_vec();
@@ -1532,11 +1536,23 @@ impl Board {
             now,
         );
 
+        // A store that stopped being filled says so on the card, because the
+        // bars look perfectly normal until somebody reads their dates.
+        let behind = self.history.behind(wall).unwrap_or(0.0);
+        let late = if self.history.stale(wall) {
+            format!(" · ค้างมา {}", crate::time::how_long(behind))
+        } else {
+            String::new()
+        };
         let (state, status) = match &self.history.status {
             Load::Ready if bars.len() >= 2 => (
-                theme::State::Ok,
+                if self.history.stale(wall) {
+                    theme::State::Wip
+                } else {
+                    theme::State::Ok
+                },
                 format!(
-                    "{} · {}",
+                    "{} · {}{}",
                     if zoom.is_whole() {
                         format!("{total} แท่ง")
                     } else {
@@ -1545,7 +1561,8 @@ impl Board {
                     self.history
                         .source
                         .map(|s| s.label())
-                        .unwrap_or("ไม่ทราบที่มา")
+                        .unwrap_or("ไม่ทราบที่มา"),
+                    late
                 ),
             ),
             Load::Loading => (theme::State::Wip, "กำลังโหลด".to_string()),
