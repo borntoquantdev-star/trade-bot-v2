@@ -367,16 +367,35 @@ async fn ask_exchange(
         return Ok(absent(format!("ตลาดตอบ {status} แต่อ่านไม่ออก")));
     };
     if !status.is_success() {
-        let message = value
-            .get("message")
-            .and_then(|message| message.as_str())
-            .unwrap_or("ไม่ได้บอกเหตุผล");
-        return Ok(absent(format!("ตลาดปฏิเสธ ({status}): {message}")));
+        return Ok(absent(said_no(status.as_u16(), &value, "ตลาดปฏิเสธ")));
     }
 
     let mut result = value.get("result").cloned().unwrap_or(Value::Null);
     add_times(&mut result);
     Ok(Json(json!({ "present": true, "result": result })))
+}
+
+/// The reason the exchange gave, if it gave one.
+///
+/// GRVT answers a refused call with `{"status":"failure","error":"..."}`.
+/// Reading only `message` meant the board reported no reason at all while
+/// the exchange had written the real one - "IP is not whitelisted" - in the
+/// field beside it, and the board went on to guess out loud at something
+/// else entirely.
+fn reason(body: &Value) -> Option<&str> {
+    ["error", "message", "detail"]
+        .iter()
+        .find_map(|key| body.get(*key).and_then(|value| value.as_str()))
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+/// `<lead> (403): IP is not whitelisted`, or the lead and the code alone.
+fn said_no(status: u16, body: &Value, lead: &str) -> String {
+    match reason(body) {
+        Some(text) => format!("{lead} ({status}): {text}"),
+        None => format!("{lead} ({status}) ไม่ได้บอกเหตุผล"),
+    }
 }
 
 /// Log in if there is no session, or if the one held is old.
@@ -417,14 +436,11 @@ async fn ensure_session(config: &Config, keys: &Keys, force: bool) -> Result<Ses
     let body: Value = response.json().await.unwrap_or(Value::Null);
 
     if !status.is_success() {
-        let message = body
-            .get("message")
-            .and_then(|message| message.as_str())
-            .unwrap_or("ไม่ได้บอกเหตุผล");
-        return Err(format!(
-            "ตลาดไม่รับกุญแจนี้ ({status}): {message} \
-             · ส่วนใหญ่คือกุญแจของ prod ไปใช้กับ testnet หรือกลับกัน"
-        ));
+        let mut why = said_no(status.as_u16(), &body, "ตลาดไม่รับกุญแจนี้");
+        if reason(&body).is_none() {
+            why.push_str(" · ส่วนใหญ่คือกุญแจของ prod ไปใช้กับ testnet หรือกลับกัน");
+        }
+        return Err(why);
     }
     let Some(cookie) = gravity_from(&set_cookie) else {
         return Err("ล็อกอินผ่านแต่ตลาดไม่ได้ให้คุกกี้มา".into());
@@ -655,5 +671,38 @@ mod tests {
         .unwrap();
         let keys = Account::from_files("testnet", vec![file]).keys().unwrap();
         assert_eq!(keys.sub_account_id.as_deref(), Some("5421993573613261"));
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_exchanges_own_words_are_what_the_card_shows() {
+        let body = json!({"status": "failure", "error": "IP is not whitelisted"});
+
+        assert_eq!(reason(&body), Some("IP is not whitelisted"));
+        assert!(said_no(403, &body, "no").contains("IP is not whitelisted"));
+    }
+
+    #[test]
+    fn message_is_still_read_for_the_calls_that_use_it() {
+        assert_eq!(
+            reason(&json!({"message": "bad signature"})),
+            Some("bad signature")
+        );
+    }
+
+    #[test]
+    fn a_refusal_with_no_words_has_none_to_quote() {
+        assert_eq!(reason(&json!({"status": "failure"})), None);
+        assert_eq!(
+            reason(&json!({"error": "   "})),
+            None,
+            "blank is not a reason"
+        );
+        assert!(said_no(401, &json!({}), "no").contains("401"));
     }
 }
