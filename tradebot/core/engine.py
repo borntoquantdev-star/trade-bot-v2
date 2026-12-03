@@ -24,7 +24,7 @@ import json
 import logging
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sized
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -359,7 +359,7 @@ class Engine:
                 )
 
             self.prices.append(price)
-            self._roll_day(now, equity)
+            self._roll_day(now, equity, positions)
             self.state.peak_equity = max(self.state.peak_equity, equity)
 
             state = PortfolioState(
@@ -685,7 +685,7 @@ class Engine:
         )
         self.resume()
 
-    def _roll_day(self, now: datetime, equity: Decimal) -> None:
+    def _roll_day(self, now: datetime, equity: Decimal, positions: Sized = ()) -> None:
         """Start a new daily loss budget at each midnight, Thai time."""
         today = trading_day(now)
         if self.state.day != today:
@@ -695,10 +695,10 @@ class Engine:
         self._lift_daily_halt(today)
         if self.state.peak_equity <= ZERO:
             self.state.peak_equity = equity
-        self._shift_baselines_on_deposit(equity)
+        self._shift_baselines_on_deposit(equity, positions)
         self.state.last_equity = equity
 
-    def _shift_baselines_on_deposit(self, equity: Decimal) -> None:
+    def _shift_baselines_on_deposit(self, equity: Decimal, positions: Sized = ()) -> None:
         """Move the day's baseline and the peak by money that arrived.
 
         Every gate here measures equity, and a deposit moves equity without
@@ -718,7 +718,15 @@ class Engine:
         so money leaving still halts, and a human decides.
         """
         last = self.state.last_equity
-        if last <= ZERO or equity <= last * DEPOSIT_JUMP:
+        if last <= ZERO or equity <= last:
+            return
+        #: The first tick of a process that holds nothing is the other way
+        #: money appears: the bot was off, it cannot have earned anything
+        #: while it was, and the account has more in it than when it last
+        #: looked.  No size test there - a 10% top-up overnight is as much a
+        #: deposit as a 10x one, and only a running bot could have traded it.
+        off_and_flat = self.ticks == 0 and not positions
+        if not off_and_flat and equity <= last * DEPOSIT_JUMP:
             return
         arrived = equity - last
         self.state.day_start_equity += arrived

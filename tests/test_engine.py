@@ -1088,6 +1088,7 @@ def test_the_drawdown_floor_keeps_its_distance_across_a_deposit(tmp_path):
 def test_an_ordinary_winning_tick_is_not_mistaken_for_a_deposit(tmp_path):
     """A 10% tick is a good trade, not a transfer, and must not move anything."""
     engine, _broker, _ticks = make_engine(tmp_path, equity=100)
+    engine.ticks = 5  # a tick in the middle of a run, not the first one
     engine.state.day = trading_day(START)
     engine.state.day_start_equity = D("100")
     engine.state.peak_equity = D("100")
@@ -1136,3 +1137,45 @@ def test_a_deposit_made_while_the_bot_was_off_is_still_a_deposit(tmp_path):
     engine._roll_day(START, D("10100"))
 
     assert engine.state.day_start_equity == D("10100")
+
+
+def test_a_top_up_while_the_bot_was_off_is_a_deposit_at_any_size(tmp_path):
+    """The bot cannot have earned money in the hours it was not running.
+
+    A 10% overnight top-up is below the jump test that catches a transfer
+    mid-run, and this is how it was missed on 3 December 2026: the daily
+    budget went on measuring from an account that no longer existed.  On the
+    first tick of a process holding no position, more money than last time
+    is money somebody put there.
+    """
+    engine, _broker, _ticks = make_engine(tmp_path, equity=100)
+    engine.state.day = trading_day(START)
+    engine.state.day_start_equity = D("9000")
+    engine.state.peak_equity = D("9000")
+    engine.state.last_equity = D("9000")
+    assert engine.ticks == 0, "nothing has run in this process yet"
+
+    engine._roll_day(START, D("10000"), positions=())
+
+    assert engine.state.day_start_equity == D("10000")
+    assert engine.state.peak_equity == D("10000")
+
+
+def test_a_position_left_open_is_not_a_deposit(tmp_path):
+    """Holding something, the price can move the account on its own.
+
+    That is a profit the bot has to answer for, not money arriving, so the
+    small-jump path is closed whenever the first tick finds a position.
+    """
+    from tradebot.types import Position
+
+    engine, _broker, _ticks = make_engine(tmp_path, equity=100)
+    engine.state.day = trading_day(START)
+    engine.state.day_start_equity = D("9000")
+    engine.state.peak_equity = D("9000")
+    engine.state.last_equity = D("9000")
+    held = Position(symbol=SYMBOL, side="buy", qty=D("1"), entry_price=D("100"))
+
+    engine._roll_day(START, D("10000"), positions=(held,))
+
+    assert engine.state.day_start_equity == D("9000"), "a gain it must answer for"
