@@ -606,16 +606,47 @@ def test_guessing_the_password_is_rate_limited_where_guessing_happens():
     )
 
 
-def test_the_board_cannot_read_the_trading_keys():
-    """It shows the market, the candles, the code and the run history.
-
-    None of that needs a key: the market stream runs in the browser. Giving
-    a public page the credentials that can place orders buys two cards.
-    """
-    service = _compose("board")
-    assert "env_file" not in service
-    assert not [key for key in service["environment"] if key.startswith("GRVT")]
-
-
 def test_the_board_cannot_write_to_the_projects_files():
     assert _compose("board")["volumes"] == [".:/bot:ro"]
+
+
+# --- the published board holds nothing that can sign an order ----------------
+
+
+def test_the_board_is_given_reading_keys_only_never_the_signing_one():
+    """The board is on the open web behind one password, by choice: it is the
+    example a class is shown. So it may answer questions about the account -
+    and must not be able to act on it. GRVT signs orders with
+    ``GRVT_PRIVATE_KEY``, which is why the board is handed a file that cannot
+    contain one rather than the bot's own ``.env``.
+    """
+    board = _compose("board")
+
+    files = board.get("env_file") or []
+    paths = [f["path"] if isinstance(f, dict) else f for f in files]
+    assert paths == ["config/.env.board"], "the bot's own .env carries the signing key"
+
+    environment = board.get("environment") or {}
+    assert not [name for name in environment if name.startswith("GRVT_")]
+
+
+def test_the_file_the_board_is_given_cannot_carry_the_signing_key():
+    """Not a convention anybody has to remember: the tool that writes it
+    copies an allowlist, and the one name that matters is not on it."""
+    import sys
+
+    sys.path.insert(0, str(ROOT / "tools"))
+    import board_env
+
+    assert "GRVT_PRIVATE_KEY" in board_env.NEVER
+    assert "GRVT_PRIVATE_KEY" not in board_env.ALLOWED
+
+    kept = board_env.pick(
+        "GRVT_API_KEY=abc\n"
+        "export GRVT_PRIVATE_KEY=0xdeadbeef\n"
+        "GRVT_TRADING_ACCOUNT_ID=99\n"
+        "# GRVT_PRIVATE_KEY=commented\n"
+    )
+
+    assert kept == ["GRVT_API_KEY=abc", "GRVT_TRADING_ACCOUNT_ID=99"]
+    assert not any("PRIVATE" in line for line in kept)
