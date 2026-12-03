@@ -177,7 +177,7 @@ def test_a_real_run_brackets_itself(tmp_path):
     assert rows[1]["first_equity"], "the run knows what it started with"
 
 
-# --- what happens to an open position when a run ends -----------------------------------------------------------
+# --- what happens to an open position when a run ends --------------------------------------------
 
 
 def run_with(tmp_path, *extra):
