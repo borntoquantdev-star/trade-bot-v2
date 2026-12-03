@@ -311,6 +311,23 @@ function guard(req, res, gate) {
     return true;
   }
 
+  // ด่านให้บริการอื่นยืมใช้ · traefik ถามที่นี่ก่อนปล่อยคำขอผ่านไปหา board
+  // (forwardauth) ทำให้ board ซึ่งเป็นโปรแกรม Rust ที่ไม่มีด่านรหัสของตัวเอง
+  // ใช้ด่านเดียวกัน หน้าล็อกอินเดียวกัน และรหัสเดียวกันกับแดชบอร์ดนี้
+  //
+  // 204 = ผ่าน · 401 = ยังไม่ได้ล็อกอิน แล้ว traefik ส่งหน้านี้กลับไปให้คนขอ
+  // หน้าล็อกอินใช้ action="/login" แบบไม่มีโดเมน จึงยิงกลับมาที่โฮสต์เดิม
+  // และคุกกี้ที่ได้ก็เป็นของโฮสต์นั้นเท่านั้น ไม่ได้แจกให้โดเมนพี่น้อง
+  if (path === "/api/auth-check") {
+    if (gate.allows(req)) {
+      res.writeHead(204).end();
+      return true;
+    }
+    res.writeHead(401, { "content-type": MIME[".html"], "cache-control": "no-store" });
+    res.end(Auth.loginPage());
+    return true;
+  }
+
   if (path === "/logout") {
     res.writeHead(303, { location: "/", "set-cookie": gate.clearCookie() });
     res.end();

@@ -516,3 +516,69 @@ def test_the_dashboard_cannot_write_to_the_bots_files():
     """
     mounts = [entry for entry in _compose("dash")["volumes"] if entry.endswith(":ro")]
     assert any(entry.endswith("/data:ro") for entry in mounts)
+
+
+# --- the board service -----------------------------------------------------
+#
+# The board is a Rust program with no password of its own, published on the
+# same internet as the dashboard. Every test here is about that sentence.
+
+
+def _labels(service: str) -> dict[str, str]:
+    return dict(entry.split("=", 1) for entry in _compose(service)["labels"])
+
+
+def test_the_board_never_comes_up_unless_it_is_asked_for():
+    assert _compose("board")["profiles"] == ["board"]
+
+
+def test_the_board_port_is_not_reachable_from_outside_the_machine():
+    """Same reason as the dashboard: traefik is the only way in."""
+    assert _compose("board")["environment"]["BOARD_BIND"] == "127.0.0.1"
+
+
+def test_the_board_asks_the_dashboards_gate_on_the_port_the_gate_listens_on():
+    """Three places, one number, and nothing fails loudly if they disagree.
+
+    A forwardauth pointing at a dead port makes traefik answer 500 for every
+    request, which looks like the board is broken rather than like the gate
+    moved.
+    """
+    dash = _compose("dash")["command"]
+    gate_port = dash[dash.index("--port") + 1]
+    address = _labels("board")["traefik.http.middlewares.tradebot-board-auth.forwardauth.address"]
+    assert address == f"http://127.0.0.1:{gate_port}/api/auth-check"
+
+
+def test_the_board_is_published_on_the_port_it_listens_on():
+    service = _compose("board")
+    published = _labels("board")["traefik.http.services.tradebot-board.loadbalancer.server.port"]
+    assert published == service["environment"]["PORT"]
+
+
+def test_logging_in_on_the_boards_host_reaches_the_gate_not_the_board():
+    """Without this router /login hits the board, which serves no login page.
+
+    The gate's own rule covers every path of that host, so the login route
+    has to outrank it - a priority that is only correct while it is higher.
+    """
+    labels = _labels("board")
+    rule = labels["traefik.http.routers.tradebot-board-login.rule"]
+    assert "/login" in rule and "/logout" in rule
+    assert labels["traefik.http.routers.tradebot-board-login.service"] == "tradebot-dash"
+    assert int(labels["traefik.http.routers.tradebot-board-login.priority"]) > 1
+
+
+def test_the_board_cannot_read_the_trading_keys():
+    """It shows the market, the candles, the code and the run history.
+
+    None of that needs a key: the market stream runs in the browser. Giving
+    a public page the credentials that can place orders buys two cards.
+    """
+    service = _compose("board")
+    assert "env_file" not in service
+    assert not [key for key in service["environment"] if key.startswith("GRVT")]
+
+
+def test_the_board_cannot_write_to_the_projects_files():
+    assert _compose("board")["volumes"] == [".:/bot:ro"]

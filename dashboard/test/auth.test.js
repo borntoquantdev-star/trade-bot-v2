@@ -192,3 +192,38 @@ test("--require-password ถูกอ่านเป็นค่าตั้ง�
   assert.equal(Server.parseArgs([]).requirePassword, false);
   assert.equal(Server.parseArgs(["--require-password"]).requirePassword, true);
 });
+
+test("ด่านให้คนอื่นยืมใช้ได้: /api/auth-check ตอบ 204 เมื่อมีตั๋ว 401 เมื่อไม่มี", async () => {
+  // เส้นทางนี้คือสิ่งที่ board (โปรแกรม Rust ที่ไม่มีด่านของตัวเอง) ใช้ผ่าน
+  // forwardauth ของ traefik · ถ้ามันตอบ 204 ให้คนที่ไม่มีตั๋ว ทั้ง board ก็เปิดโล่ง
+  const { spawn } = require("node:child_process");
+  const path = require("node:path");
+  const root = path.join(__dirname, "..", "..");
+  const hash = Auth.hashPassword("รหัสสำหรับเทส 1234");
+  const server = spawn(
+    process.execPath,
+    ["dashboard/server.js", "--logs", "dashboard/test", "--port", "4399"],
+    { cwd: root, env: { ...process.env, DASH_PASSWORD_HASH: hash, DASH_SESSION_SECRET: "s" } },
+  );
+  try {
+    for (let i = 0; i < 60; i += 1) {
+      try {
+        await fetch("http://127.0.0.1:4399/api/auth-check");
+        break;
+      } catch {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    }
+    const no = await fetch("http://127.0.0.1:4399/api/auth-check", { redirect: "manual" });
+    assert.equal(no.status, 401);
+    assert.match(await no.text(), /ต้องใส่รหัสก่อน/);
+
+    const ticket = Auth.signSession("s", Date.now());
+    const yes = await fetch("http://127.0.0.1:4399/api/auth-check", {
+      headers: { cookie: `tradebot_dash=${ticket}` },
+    });
+    assert.equal(yes.status, 204);
+  } finally {
+    server.kill();
+  }
+});

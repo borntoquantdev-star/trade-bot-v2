@@ -159,3 +159,61 @@ services:
       - traefik.http.middlewares.tradebot-dash-rate.ratelimit.burst=20
     profiles:
       - dash
+
+  # board — หน้าที่มีโค้ดเดินทีละบรรทัด กราฟแท่งเทียน และการ์ดบัญชี
+  # ต่างจาก dash ตรงที่เป็นโปรแกรม Rust + WASM และ**ไม่มีด่านรหัสของตัวเอง**
+  #
+  #   docker compose --profile board up -d
+  #
+  # อิมเมจไม่ได้ build ที่นี่: build Rust+WASM บน VPS 2 คอร์ที่ดิสก์เหลือน้อย
+  # คือการเอาเครื่องที่มีงานคนอื่นอยู่ไปเสี่ยง · build ที่อื่นแล้วส่งเข้ามาด้วย
+  #   docker save tradebot-board:latest | ssh root@<ip> docker load
+  board:
+    image: tradebot-board:latest
+    network_mode: host
+
+    environment:
+      # ผูกกับ loopback เหมือน dash: ทางเข้าเดียวคือ https ผ่าน traefik
+      BOARD_BIND: 127.0.0.1
+      PORT: "4340"
+      BOARD_DIST: /app/dist
+      BOARD_LOGS: /bot/var/data
+      BOARD_CANDLES: /bot/data/candles
+      # การ์ดโค้ดอ่านซอร์สของบอทเพื่อโชว์บรรทัดที่มันเดิน
+      BOARD_CODE: /bot
+      BOARD_CONFIG: config/testnet.yaml
+
+    volumes:
+      # ทั้งโปรเจคแบบอ่านอย่างเดียว — board ไม่เคยต้องเขียนอะไร
+      - .:/bot:ro
+
+    # **ไม่ได้ให้กุญแจเทรด** โดยตั้งใจ: ตลาด กราฟ โค้ด และประวัติการรันมาจากไฟล์
+    # กับสตรีมสาธารณะที่วิ่งในเบราว์เซอร์ ไม่ต้องมีกุญแจ · การ์ดบัญชีกับ #trip
+    # จะบอกว่ายังไม่ได้ตั้งกุญแจ ซึ่งเป็นราคาที่ยอมจ่ายเพื่อให้หน้าเว็บสาธารณะ
+    # ไม่ได้ถือสิ่งที่ส่งออเดอร์ได้ · อยากเปิดก็เพิ่ม env_file ของ config/.env เอง
+    # แล้วรับรู้ว่าแลกอะไรไป
+
+    restart: unless-stopped
+
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.tradebot-board.rule=Host(`board.srv1427881.hstgr.cloud`)
+      - traefik.http.routers.tradebot-board.entrypoints=websecure
+      - traefik.http.routers.tradebot-board.tls.certresolver=letsencrypt
+      - traefik.http.routers.tradebot-board.service=tradebot-board
+      - traefik.http.services.tradebot-board.loadbalancer.server.port=4340
+      # ยืมด่านรหัสของ dash มาใช้ · traefik ถาม /api/auth-check ก่อนทุกคำขอ
+      # ได้ 204 ก็ปล่อยผ่าน ได้ 401 ก็ส่งหน้าใส่รหัสกลับไปให้คนขอ
+      - traefik.http.routers.tradebot-board.middlewares=tradebot-board-auth,tradebot-board-rate
+      - traefik.http.middlewares.tradebot-board-auth.forwardauth.address=http://127.0.0.1:4318/api/auth-check
+      - traefik.http.middlewares.tradebot-board-rate.ratelimit.average=20
+      - traefik.http.middlewares.tradebot-board-rate.ratelimit.burst=60
+      # /login กับ /logout ของโฮสต์นี้ต้องไปถึง dash ไม่ใช่ board
+      # priority สูงกว่า เพราะกฎของ board ครอบทุก path ของโฮสต์เดียวกัน
+      - traefik.http.routers.tradebot-board-login.rule=Host(`board.srv1427881.hstgr.cloud`) && (Path(`/login`) || Path(`/logout`))
+      - traefik.http.routers.tradebot-board-login.priority=100
+      - traefik.http.routers.tradebot-board-login.entrypoints=websecure
+      - traefik.http.routers.tradebot-board-login.tls.certresolver=letsencrypt
+      - traefik.http.routers.tradebot-board-login.service=tradebot-dash
+    profiles:
+      - board
