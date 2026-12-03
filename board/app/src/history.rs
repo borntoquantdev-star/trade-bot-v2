@@ -274,7 +274,7 @@ impl Past {
             }
             let tx = self.tx.clone();
             ehttp::fetch(
-                ehttp::Request::get(crate::api::url("/api/runs")),
+                crate::api::get(crate::api::url("/api/runs")),
                 move |result| {
                     let _ = tx.send(Got::Runs(read(result, "runs")));
                 },
@@ -288,7 +288,7 @@ impl Past {
             }
             let tx = self.tx.clone();
             ehttp::fetch(
-                ehttp::Request::get(crate::api::url("/api/days")),
+                crate::api::get(crate::api::url("/api/days")),
                 move |result| {
                     let _ = tx.send(Got::Days(read(result, "days")));
                 },

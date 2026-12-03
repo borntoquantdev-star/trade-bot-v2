@@ -639,7 +639,7 @@ impl Account {
     fn fetch(&self, kind: Kind) {
         let tx = self.tx.clone();
         let url = crate::api::url(&kind.route());
-        ehttp::fetch(ehttp::Request::get(url), move |result| {
+        ehttp::fetch(crate::api::get(url), move |result| {
             let _ = tx.send(decode(kind, result));
         });
     }

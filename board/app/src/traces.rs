@@ -71,7 +71,7 @@ impl Traces {
         let tx = self.tx.clone();
         let wanted = at.to_owned();
         let path = format!("/api/trace?at={}", crate::code::encode(at));
-        ehttp::fetch(ehttp::Request::get(crate::api::url(&path)), move |result| {
+        ehttp::fetch(crate::api::get(crate::api::url(&path)), move |result| {
             let _ = tx.send((wanted, read(result)));
         });
     }

@@ -456,7 +456,7 @@ impl Exchange {
         let tx = self.tx.clone();
         let url = crate::api::url(&kind.route(&self.symbol));
         let symbol = self.symbol.clone();
-        ehttp::fetch(ehttp::Request::get(url), move |result| {
+        ehttp::fetch(crate::api::get(url), move |result| {
             let _ = tx.send(decode(kind, &symbol, result));
         });
     }

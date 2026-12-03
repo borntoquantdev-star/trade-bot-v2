@@ -482,7 +482,7 @@ impl Code {
 
 fn fetch_plan(tx: Sender<Got>) {
     ehttp::fetch(
-        ehttp::Request::get(crate::api::url("/api/stages")),
+        crate::api::get(crate::api::url("/api/stages")),
         move |result| {
             let (plan, from_bot) = read_plan(result);
             let _ = tx.send(Got::Plan(plan, from_bot));
@@ -545,7 +545,7 @@ fn read_stages(value: &serde_json::Value) -> Vec<Call> {
 fn fetch(tx: Sender<Got>, key: Key) {
     let path = format!("/api/code?file={}&line={}", encode(&key.0), key.1);
     let sent = key.clone();
-    ehttp::fetch(ehttp::Request::get(crate::api::url(&path)), move |result| {
+    ehttp::fetch(crate::api::get(crate::api::url(&path)), move |result| {
         let _ = tx.send(Got::One(sent, decode(result)));
     });
 }

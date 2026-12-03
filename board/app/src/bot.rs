@@ -1149,7 +1149,7 @@ impl Bot {
     fn fetch_state(&self) {
         let tx = self.tx.clone();
         ehttp::fetch(
-            ehttp::Request::get(crate::api::url("/api/state")),
+            crate::api::get(crate::api::url("/api/state")),
             move |result| {
                 let _ = tx.send(Got::State(decode_state(result)));
             },
@@ -1159,7 +1159,7 @@ impl Bot {
     fn fetch_audit(&self) {
         let tx = self.tx.clone();
         ehttp::fetch(
-            ehttp::Request::get(crate::api::url("/api/audit")),
+            crate::api::get(crate::api::url("/api/audit")),
             move |result| {
                 let _ = tx.send(Got::Audit(decode_audit(result)));
             },
@@ -1169,7 +1169,7 @@ impl Bot {
     fn fetch_backtest(&self) {
         let tx = self.tx.clone();
         ehttp::fetch(
-            ehttp::Request::get(crate::api::url("/api/backtest")),
+            crate::api::get(crate::api::url("/api/backtest")),
             move |result| {
                 let _ = tx.send(Got::Back(decode_backtest(result)));
             },

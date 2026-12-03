@@ -214,7 +214,7 @@ impl History {
             Source::Live => format!("/api/kline?symbol={symbol}&interval={interval}&limit={limit}"),
         };
         let tx = self.tx.clone();
-        ehttp::fetch(ehttp::Request::get(crate::api::url(&url)), move |result| {
+        ehttp::fetch(crate::api::get(crate::api::url(&url)), move |result| {
             let _ = tx.send(decode_response(result, source));
         });
     }
