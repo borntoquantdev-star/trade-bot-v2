@@ -42,7 +42,10 @@ jobs:
       - name: Generated AI files are up to date
         run: python tools/build_agent_files.py --check
       - name: Dashboard tests
-        run: node --test dashboard/test/pipeline.test.js dashboard/test/tail.test.js dashboard/test/server.test.js
+        # Every file, not a list of names: a list silently stops covering the
+        # file somebody adds next, and that is exactly what happened to
+        # backtest.test.js - it existed for weeks and CI never ran it.
+        run: node --test "dashboard/test/*.test.js"
 
   image:
     # The image gets a job of its own because the bug it catches cannot be

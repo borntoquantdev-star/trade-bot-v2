@@ -1,0 +1,203 @@
+/* ด่านรหัสของแดชบอร์ด — มีเมื่อตั้งรหัสไว้ ไม่มีเมื่อไม่ได้ตั้ง
+ *
+ * แดชบอร์ดนี้ออกแบบมาให้เปิดในเครื่องตัวเองแบบไม่ต้องตั้งอะไรเลย และนั่นยังเป็น
+ * ค่าตั้งต้น: ไม่มี DASH_PASSWORD_HASH ก็ไม่มีด่าน เหมือนเดิมทุกอย่าง
+ * ด่านนี้มีไว้สำหรับกรณีเดียวคือเอาแดชบอร์ดขึ้นเน็ต ซึ่งหน้านี้แสดงทุนในบัญชี
+ * ออเดอร์ และประวัติการตัดสินใจ — ของที่ไม่ควรให้ใครเดินผ่านมาอ่าน
+ *
+ * สิ่งที่ตั้งใจไม่ทำ: ไม่มีผู้ใช้หลายคน ไม่มีสมัครสมาชิก ไม่มีลืมรหัส
+ * รหัสเดียวร่วมกัน เก็บเป็น hash เท่านั้น และไม่มีอะไรในนี้เขียนไฟล์
+ *
+ * ไม่มี dependency เหมือนทั้งโฟลเดอร์นี้ — scrypt กับ hmac มาจาก node เอง
+ */
+
+"use strict";
+
+const crypto = require("node:crypto");
+
+// scrypt ที่พารามิเตอร์แนะนำของ node (N=16384) ใช้เวลาราว 50-100 ms ต่อครั้ง
+// ซึ่งคือจุดประสงค์: การเดารหัสแบบยิงรัวแพงขึ้นเป็นหมื่นเท่าเทียบกับ sha256
+const SCRYPT = Object.freeze({ N: 16384, r: 8, p: 1, keylen: 32 });
+const COOKIE = "tradebot_dash";
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const MAX_TRIES = 5;
+const LOCKOUT_MS = 15 * 60 * 1000;
+
+/** เก็บรหัสเป็นข้อความบรรทัดเดียวที่พาพารามิเตอร์ของตัวเองไปด้วย */
+function hashPassword(password, salt) {
+  const use = salt || crypto.randomBytes(16);
+  const key = crypto.scryptSync(password, use, SCRYPT.keylen, {
+    N: SCRYPT.N,
+    r: SCRYPT.r,
+    p: SCRYPT.p,
+  });
+  return [
+    "scrypt",
+    SCRYPT.N,
+    SCRYPT.r,
+    SCRYPT.p,
+    use.toString("base64"),
+    key.toString("base64"),
+  ].join("$");
+}
+
+/** จริงเมื่อรหัสตรง · false เมื่อไม่ตรงหรือ hash อ่านไม่ออก ไม่โยน */
+function verifyPassword(password, stored) {
+  if (typeof stored !== "string") return false;
+  const parts = stored.split("$");
+  if (parts.length !== 6 || parts[0] !== "scrypt") return false;
+  const [, n, r, p, salt, expected] = parts;
+  let key;
+  try {
+    key = crypto.scryptSync(String(password), Buffer.from(salt, "base64"), SCRYPT.keylen, {
+      N: Number(n),
+      r: Number(r),
+      p: Number(p),
+    });
+  } catch {
+    return false;
+  }
+  const want = Buffer.from(expected, "base64");
+  // ความยาวต่างกันทำให้ timingSafeEqual โยน จึงเทียบความยาวก่อน
+  if (want.length !== key.length) return false;
+  return crypto.timingSafeEqual(want, key);
+}
+
+/** ตั๋วเข้าใช้: เวลาออกตั๋ว + ลายเซ็น ไม่มีอะไรให้แก้ฝั่งเบราว์เซอร์ */
+function signSession(secret, issuedAt) {
+  const stamp = String(issuedAt);
+  const mac = crypto.createHmac("sha256", secret).update(stamp).digest("base64url");
+  return `${stamp}.${mac}`;
+}
+
+function readSession(secret, token, now, ttl = SESSION_TTL_MS) {
+  if (typeof token !== "string" || !token.includes(".")) return false;
+  const [stamp, mac] = token.split(".", 2);
+  const issued = Number(stamp);
+  if (!Number.isFinite(issued)) return false;
+  const want = Buffer.from(signSession(secret, issued).split(".")[1], "base64url");
+  const got = Buffer.from(mac, "base64url");
+  if (want.length !== got.length || !crypto.timingSafeEqual(want, got)) return false;
+  // ตั๋วที่ลงวันที่ในอนาคตถือว่าใช้ไม่ได้ ไม่ใช่ใช้ได้นานเป็นพิเศษ
+  return issued <= now && now - issued < ttl;
+}
+
+function parseCookies(header) {
+  const out = {};
+  for (const piece of String(header || "").split(";")) {
+    const at = piece.indexOf("=");
+    if (at < 0) continue;
+    out[piece.slice(0, at).trim()] = piece.slice(at + 1).trim();
+  }
+  return out;
+}
+
+/** หน้าใส่รหัส · ไม่มีชื่อบัญชี ไม่มีตัวเลข ไม่มีอะไรที่ยังไม่ได้ล็อกอินก็อ่านได้ */
+function loginPage({ failed = false, locked = false } = {}) {
+  const message = locked
+    ? "ใส่ผิดหลายครั้งเกินไป รอ 15 นาทีแล้วลองอีกครั้ง"
+    : failed
+      ? "รหัสไม่ถูกต้อง"
+      : "";
+  return `<!doctype html>
+<html lang="th"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Trade Bot</title>
+<style>
+  :root { color-scheme: dark }
+  body { margin:0; min-height:100vh; display:grid; place-items:center;
+         background:#14110e; color:#f1e9dd;
+         font-family:system-ui,-apple-system,"Segoe UI",sans-serif }
+  form { background:#1d1915; border:1px solid #2e2823; border-radius:18px;
+         padding:32px; width:min(360px,calc(100vw - 32px)) }
+  h1 { margin:0 0 4px; font-size:17px; letter-spacing:.02em }
+  p.sub { margin:0 0 20px; color:#9a9088; font-size:13px }
+  label { display:block; font-size:12px; color:#9a9088; margin-bottom:6px }
+  input { width:100%; box-sizing:border-box; padding:11px 12px; border-radius:11px;
+          border:1px solid #3a332c; background:#14110e; color:#f1e9dd; font-size:15px }
+  input:focus { outline:2px solid #ff6b3d; outline-offset:1px; border-color:#ff6b3d }
+  button { margin-top:16px; width:100%; padding:11px; border:0; border-radius:11px;
+           background:#ff6b3d; color:#14110e; font-size:15px; font-weight:600; cursor:pointer }
+  .msg { margin-top:14px; font-size:13px; color:#ff8f6b; min-height:1em }
+</style></head>
+<body><form method="post" action="/login">
+  <h1>Trade Bot</h1>
+  <p class="sub">หน้านี้ต้องใส่รหัสก่อน</p>
+  <label for="p">รหัส</label>
+  <input id="p" name="password" type="password" autocomplete="current-password" autofocus required>
+  <button type="submit">เข้าดู</button>
+  <div class="msg">${message}</div>
+</form></body></html>`;
+}
+
+/** ตัวนับการเดารหัสต่อหนึ่งที่มา · อยู่ในหน่วยความจำ รีสตาร์ทแล้วเริ่มใหม่ */
+function createGate({ hash, secret, now = Date.now } = {}) {
+  const tries = new Map();
+
+  function state(who, at) {
+    const row = tries.get(who);
+    // >= เพราะหน้าเว็บบอกว่า "รอ 15 นาที" ครบ 15 นาทีพอดีต้องเข้าได้
+    if (!row || at - row.last >= LOCKOUT_MS) return { count: 0, last: 0 };
+    return row;
+  }
+
+  return {
+    /** ไม่ได้ตั้งรหัส = ไม่มีด่าน และนั่นคือค่าตั้งต้นของการรันในเครื่อง */
+    required: Boolean(hash),
+
+    locked(who, at = now()) {
+      return state(who, at).count >= MAX_TRIES;
+    },
+
+    /** จริงเมื่อคำขอนี้มีตั๋วที่ใช้ได้ */
+    allows(req, at = now()) {
+      if (!hash) return true;
+      return readSession(secret, parseCookies(req.headers?.cookie)[COOKIE], at);
+    },
+
+    /** คืนตั๋วเมื่อรหัสถูก · null เมื่อผิดหรือถูกล็อกอยู่ */
+    login(password, who, at = now()) {
+      if (this.locked(who, at)) return null;
+      if (!verifyPassword(password, hash)) {
+        const row = state(who, at);
+        tries.set(who, { count: row.count + 1, last: at });
+        return null;
+      }
+      tries.delete(who);
+      return signSession(secret, at);
+    },
+
+    /** Secure เฉพาะเมื่อมาทาง https จริง ไม่งั้นเบราว์เซอร์จะไม่ส่งคุกกี้กลับมาเลย
+     *  ตอนเปิดในเครื่องผ่าน http และคนใช้จะล็อกอินไม่ได้โดยไม่มีอะไรบอก */
+    cookie(token, secure) {
+      const bits = [
+        `${COOKIE}=${token}`,
+        "Path=/",
+        "HttpOnly",
+        "SameSite=Strict",
+        `Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`,
+      ];
+      if (secure) bits.push("Secure");
+      return bits.join("; ");
+    },
+
+    clearCookie() {
+      return `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0`;
+    },
+  };
+}
+
+module.exports = {
+  COOKIE,
+  LOCKOUT_MS,
+  MAX_TRIES,
+  SESSION_TTL_MS,
+  createGate,
+  hashPassword,
+  loginPage,
+  parseCookies,
+  readSession,
+  signSession,
+  verifyPassword,
+};

@@ -5,6 +5,7 @@ config.yaml
 .env.*
 bot/.env
 config/.env
+config/dash.env
 # The student's name for the board's submission card: a person, not a secret,
 # but not the repository's either.
 config/student.json

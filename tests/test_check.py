@@ -388,11 +388,11 @@ def test_the_image_pins_utc():
     ), "the image must pin UTC; see the comment above its ENV block"
 
 
-def _compose():
+def _compose(service: str = "bot"):
     import yaml
 
     path = Path(__file__).resolve().parents[1] / "docker-compose.yml"
-    return yaml.safe_load(path.read_text(encoding="utf-8"))["services"]["bot"]
+    return yaml.safe_load(path.read_text(encoding="utf-8"))["services"][service]
 
 
 def test_compose_runs_the_same_command_railway_is_told_to_run():
@@ -449,3 +449,70 @@ def test_compose_mounts_the_folder_the_state_file_is_written_to():
     state = command[command.index("--state-file") + 1]
     targets = [entry.split(":")[1] for entry in service["volumes"]]
     assert any(state.startswith(target.rstrip("/") + "/") for target in targets)
+
+
+# --- the dashboard service -------------------------------------------------
+#
+# This one is public. Everything below is about the difference between "a page
+# the owner opens on their laptop" and "a page on the internet showing what is
+# in a trading account", because the second one is what these labels create.
+
+
+def test_the_dashboard_never_comes_up_unless_it_is_asked_for():
+    """It carries traefik labels, so starting it means publishing it.
+
+    Somebody who typed `docker compose up -d` to run a bot must not get a
+    public page as a side effect. The profile is what makes that impossible.
+    """
+    assert _compose("dash")["profiles"] == ["dash"]
+
+
+def test_the_dashboard_refuses_to_start_without_a_password():
+    """Forgetting the password file must break the deploy, not open it.
+
+    Without --require-password a missing DASH_PASSWORD_HASH means no gate at
+    all, which is the one failure nobody would notice from the outside.
+    """
+    assert "--require-password" in _compose("dash")["command"]
+
+
+def test_the_dashboard_port_is_not_reachable_from_outside_the_machine():
+    """Only traefik may reach it, and traefik runs on this same host.
+
+    Binding 0.0.0.0 would put the page on the public IP over plain http, next
+    to the https route - same data, no certificate, and the password typed in
+    clear text.
+    """
+    command = _compose("dash")["command"]
+    assert command[command.index("--host") + 1] == "127.0.0.1"
+
+
+def test_the_dashboard_is_published_on_the_port_it_listens_on():
+    """The label and the command are two places that must say one number."""
+    service = _compose("dash")
+    listening = service["command"][service["command"].index("--port") + 1]
+    labels = dict(entry.split("=", 1) for entry in service["labels"])
+    published = labels["traefik.http.services.tradebot-dash.loadbalancer.server.port"]
+    assert published == str(listening)
+
+
+def test_the_dashboard_cannot_read_the_trading_keys():
+    """A page that only displays things has no business holding keys.
+
+    It reads files the bot wrote; it never logs in anywhere. If config/.env
+    ever appears here, a page on the internet is one bug away from the keys
+    that can place orders.
+    """
+    service = _compose("dash")
+    files = [entry["path"] for entry in service["env_file"]]
+    assert files == ["config/dash.env"]
+    assert all("config/.env" not in entry for entry in service["volumes"])
+
+
+def test_the_dashboard_cannot_write_to_the_bots_files():
+    """Read-only, so a bug in the page can never touch state.json.
+
+    state.json is what holds the kill switch and the drawdown history.
+    """
+    mounts = [entry for entry in _compose("dash")["volumes"] if entry.endswith(":ro")]
+    assert any(entry.endswith("/data:ro") for entry in mounts)

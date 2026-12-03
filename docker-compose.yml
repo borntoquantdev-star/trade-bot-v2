@@ -100,3 +100,62 @@ services:
     # The bot listens on no port. There is no healthcheck here on purpose: a
     # healthcheck that restarts a halted bot is the restart policy argument
     # again, wearing a different hat.
+
+  # แดชบอร์ดให้คนอื่นดู — ไม่บังคับ และไม่ขึ้นมาเองถ้าไม่เรียก profile
+  #
+  #   docker compose --profile dash up -d
+  #
+  # ทำไมต้องมี profile: บริการนี้มี label ของ traefik ติดอยู่ ซึ่งหมายความว่า
+  # "ขึ้นมาแล้วอยู่บนอินเทอร์เน็ตทันที" คนที่ตั้งใจแค่รันบอทจึงไม่ควรได้สิ่งนี้มาฟรี
+  dash:
+    image: node:22-alpine
+    working_dir: /app
+
+    # host network เพราะ traefik บนเครื่องนี้ก็ host network และหากันเจอทาง 127.0.0.1
+    # (ของที่พิสูจน์แล้วบนเครื่องนั้น ไม่ใช่ท่าที่คิดเอง)
+    network_mode: host
+
+    # --host 127.0.0.1 คือหัวใจ: พอร์ตนี้ไม่โผล่บน IP สาธารณะ มีแต่ traefik
+    # ที่อยู่ในเครื่องเดียวกันเท่านั้นที่ต่อได้ ฉะนั้นทางเข้าทางเดียวคือ https + ด่านรหัส
+    # --require-password ทำให้ "ลืมตั้งรหัส" กลายเป็นคอนเทนเนอร์ที่ไม่ขึ้น
+    # ไม่ใช่แดชบอร์ดเปล่าที่ใครก็อ่านทุนในบัญชีได้
+    command:
+      - node
+      - dashboard/server.js
+      - --logs
+      - /data
+      - --host
+      - 127.0.0.1
+      - --port
+      - "4318"
+      - --require-password
+
+    volumes:
+      # โค้ดแดชบอร์ดอ่านอย่างเดียว ไม่ต้อง build image ใหม่เวลาแก้หน้าเว็บ
+      - ./dashboard:/app/dashboard:ro
+      # ไฟล์ของบอท อ่านอย่างเดียว — หน้าเว็บต้องไม่มีทางเขียนทับ state.json ได้
+      - ./var/data:/data:ro
+
+    # กุญแจของแดชบอร์ดอยู่คนละไฟล์กับกุญแจเทรดโดยตั้งใจ
+    # คอนเทนเนอร์ที่ทำหน้าที่แค่แสดงผลไม่ควรถือกุญแจที่ส่งออเดอร์ได้
+    env_file:
+      - path: config/dash.env
+        required: false
+
+    # ต่างจากบอท: ตัวนี้รีสตาร์ทได้ไม่มีผลเสีย เพราะมันไม่เทรด
+    # มันแค่อ่านไฟล์ ที่ห้ามรีสตาร์ทเองคือสิ่งที่ส่งออเดอร์ได้
+    restart: unless-stopped
+
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.tradebot-dash.rule=Host(`bot-dash.srv1427881.hstgr.cloud`)
+      - traefik.http.routers.tradebot-dash.entrypoints=websecure
+      - traefik.http.routers.tradebot-dash.tls.certresolver=letsencrypt
+      - traefik.http.routers.tradebot-dash.service=tradebot-dash
+      - traefik.http.services.tradebot-dash.loadbalancer.server.port=4318
+      # ด่านรหัสในแอพจำกัดการเดารหัสอยู่แล้ว อันนี้กันคนยิงถี่ก่อนถึงแอพ
+      - traefik.http.routers.tradebot-dash.middlewares=tradebot-dash-rate
+      - traefik.http.middlewares.tradebot-dash-rate.ratelimit.average=5
+      - traefik.http.middlewares.tradebot-dash-rate.ratelimit.burst=20
+    profiles:
+      - dash
