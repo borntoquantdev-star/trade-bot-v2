@@ -107,7 +107,7 @@ function loginPage({ failed = false, wait = 0 } = {}) {
   const seconds = Math.ceil(wait / 1000);
   const message = failed
     ? seconds > 0
-      ? `รหัสไม่ถูกต้อง · ลองใหม่ได้เลย (ครั้งถัดไปจะตอบช้าลง ${seconds} วินาที)`
+      ? `รหัสไม่ถูกต้อง · คำตอบนี้ถูกถ่วงไว้ ${seconds} วินาที ผิดอีกจะช้าขึ้นอีก`
       : "รหัสไม่ถูกต้อง"
     : "";
   return `<!doctype html>
