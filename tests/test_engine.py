@@ -5,6 +5,7 @@ tests are offline and do not sleep.
 """
 
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -12,6 +13,7 @@ import pytest
 
 from tradebot.brokers.base import BrokerAuthError, BrokerError
 from tradebot.brokers.paper import PaperBroker, fixed_price, price_series, random_walk
+from tradebot.cli.main import _state_is_this_accounts
 from tradebot.core.config import load_config
 from tradebot.core.engine import Engine, EngineState, TickResult
 from tradebot.money import D
@@ -958,3 +960,85 @@ def test_halting_does_not_raise_when_the_state_file_cannot_be_written(tmp_path):
     engine.halt("DAILY_LOSS_LIMIT: out of budget")
     assert engine.state.halted is True
     assert engine.state.halt_reason == "DAILY_LOSS_LIMIT: out of budget"
+
+
+# --- which account the state file belongs to ---------------------------------
+
+GRVT_KEYS = {"grvt": {"api_key": "k", "private_key": "p", "trading_account_id": "acct-1"}}
+
+
+def test_the_state_file_records_which_account_it_is(tmp_path):
+    """Written at start-up, so the next run can tell whether the file is its own."""
+    engine, _, _ = make_engine(tmp_path, config_data=GRVT_KEYS)
+    saved = EngineState.load(tmp_path / "state.json")
+    assert saved.account == engine.config.account_fingerprint() != ""
+
+
+def test_a_paper_state_file_belongs_to_no_account(tmp_path):
+    """No credentials, no account: nothing for the file to be checked against."""
+    make_engine(tmp_path)
+    assert EngineState.load(tmp_path / "state.json").account == ""
+
+
+def test_a_state_file_from_another_account_is_refused(tmp_path, caplog):
+    """The bug this guard exists for, in miniature.
+
+    A state file carries a peak equity, a daily baseline and any halt, and all
+    three belong to one account.  On a real deploy (3 Dec 2026) the trading
+    account id was swapped and the bot read the previous account's 29,405 peak
+    against the new account's 100 USDT, then halted for a 99.7% drawdown that
+    had never happened.  Refusing here is also what stops the reverse trick:
+    clearing a drawdown halt by switching accounts and switching back.
+    """
+    config = load_config(data={**GRVT_KEYS, "trading": {"symbol": SYMBOL}}, env={})
+    state = tmp_path / "state.json"
+    EngineState(peak_equity=D("29405.76"), account="0123456789ab").save(state)
+    engine = Engine(
+        config=config,
+        broker=PaperBroker(fixed_price(100_000), config.instrument, equity=D(100)),
+        strategy=ScriptedStrategy(),
+        state_path=state,
+    )
+    log = logging.getLogger("tradebot")
+    with caplog.at_level(logging.ERROR, logger="tradebot"):
+        assert _state_is_this_accounts(engine, config, log) == 2
+    said = caplog.text
+    assert "0123456789ab" in said and config.account_fingerprint() in said
+    assert "--resume is not the answer" in said
+    # And the peak it refused to use is still in the file, unread and unchanged.
+    assert EngineState.load(state).peak_equity == D("29405.76")
+
+
+def test_its_own_state_file_is_not_refused(tmp_path):
+    config = load_config(data={**GRVT_KEYS, "trading": {"symbol": SYMBOL}}, env={})
+    state = tmp_path / "state.json"
+    EngineState(account=config.account_fingerprint()).save(state)
+    engine = Engine(
+        config=config,
+        broker=PaperBroker(fixed_price(100_000), config.instrument),
+        strategy=ScriptedStrategy(),
+        state_path=state,
+    )
+    assert _state_is_this_accounts(engine, config, logging.getLogger("tradebot")) is None
+
+
+def test_a_state_file_written_before_this_guard_is_adopted_not_refused(tmp_path):
+    """Every state file in the field today has no account in it.
+
+    Refusing those would stop every bot already running the moment it is
+    upgraded, for a mismatch nobody can confirm.  An unmarked file is taken as
+    this account's and stamped at start-up; from then on it is checked.
+    """
+    config = load_config(data={**GRVT_KEYS, "trading": {"symbol": SYMBOL}}, env={})
+    state = tmp_path / "state.json"
+    EngineState(peak_equity=D("500")).save(state)
+    assert "account" in json.loads(state.read_text(encoding="utf-8"))
+    engine = Engine(
+        config=config,
+        broker=PaperBroker(fixed_price(100_000), config.instrument),
+        strategy=ScriptedStrategy(),
+        state_path=state,
+    )
+    assert _state_is_this_accounts(engine, config, logging.getLogger("tradebot")) is None
+    engine.start()
+    assert EngineState.load(state).account == config.account_fingerprint()

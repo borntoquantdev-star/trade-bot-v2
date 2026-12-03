@@ -29,6 +29,7 @@ regression test in ``tests/test_config.py``:
 from __future__ import annotations
 
 import copy
+import hashlib
 import os
 import re
 from collections.abc import Mapping, MutableMapping
@@ -288,6 +289,44 @@ class BotConfig:
         except ConfigError:
             return False
         return True
+
+    def account_fingerprint(self) -> str:
+        """Which account this config trades, as 12 hex characters.
+
+        The state file carries a peak equity, a daily starting equity and a
+        halt.  All three describe one account, and nothing in the file used to
+        say which - so pointing the same state file at a second account made
+        the risk gate measure a drawdown that never happened.  Measured on a
+        real deploy (3 Dec 2026): a 100 USDT account inherited the 29,405 peak
+        of the account before it and halted on its first tick, reporting a
+        99.7% drawdown that nobody had suffered.
+
+        A hash rather than the id itself, because the id is held in a
+        :class:`Secret` and the logger redacts it; writing it in clear into a
+        file the dashboard reads would undo that on the quiet.  Twelve hex
+        characters is plenty to tell two accounts apart, and tells an onlooker
+        nothing about either.
+
+        Empty when there are no credentials: paper runs trade no account, so
+        there is nothing for their state file to belong to.
+        """
+        if not self.has_credentials:
+            return ""
+        if self.exchange == "grvt":
+            parts = [
+                "grvt",
+                self.grvt.env,
+                self.grvt.trading_account_id.reveal(),
+                self.grvt.sub_account_id,
+            ]
+        else:
+            parts = [
+                "hyperliquid",
+                self.hyperliquid.network,
+                self.hyperliquid.account_address.reveal(),
+                self.hyperliquid.vault_address.reveal(),
+            ]
+        return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:12]
 
     def require_live_credentials(self) -> None:
         """Raise unless everything needed to trade for real is present.

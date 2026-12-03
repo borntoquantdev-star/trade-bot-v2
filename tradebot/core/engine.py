@@ -75,6 +75,12 @@ class EngineState:
     #: whether that has happened, so a halt with none stays put.
     halt_day: str = ""
     sent_order_ids: list[str] = field(default_factory=list)
+    #: Which account the numbers above belong to - see
+    #: :meth:`BotConfig.account_fingerprint`.  Without it, pointing this file
+    #: at a second account hands that account another one's peak equity and
+    #: daily baseline, and the risk gate reports a loss that never happened.
+    #: Empty on a paper state file, which belongs to no account.
+    account: str = ""
     #: Which modules this bot is running, written at start-up.
     #:
     #: Not state that has to survive a restart - it is rewritten every time
@@ -102,6 +108,7 @@ class EngineState:
             halt_reason=str(raw.get("halt_reason", "")),
             halt_day=str(raw.get("halt_day", "")),
             sent_order_ids=list(raw.get("sent_order_ids", []))[-500:],
+            account=str(raw.get("account", "")),
             strategy_module=str(raw.get("strategy_module", "")),
             broker_module=str(raw.get("broker_module", "")),
         )
@@ -118,6 +125,7 @@ class EngineState:
             "halt_reason": self.halt_reason,
             "halt_day": self.halt_day,
             "sent_order_ids": self.sent_order_ids[-500:],
+            "account": self.account,
             "strategy_module": self.strategy_module,
             "broker_module": self.broker_module,
         }
@@ -249,6 +257,11 @@ class Engine:
         # watching knows whose code to show without being told.
         self.state.strategy_module = type(self.strategy).__module__
         self.state.broker_module = type(self.broker).__module__
+        # Stamp whose account these numbers describe.  Whether this file was
+        # allowed to be this account's is settled before the engine starts
+        # (see ``_state_is_this_accounts``); by here it is, so recording it
+        # claims the file rather than overwriting somebody else's claim.
+        self.state.account = self.config.account_fingerprint()
         self._lift_daily_halt(trading_day(self.clock()))
         self._save_state()
         if self.state.halted:

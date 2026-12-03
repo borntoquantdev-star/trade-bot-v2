@@ -462,3 +462,64 @@ def test_secret_values_skips_the_fields_that_were_left_empty():
     # An empty Secret is not a secret, and "" would match every line.
     config = load_config(data={"exchange": "grvt"}, env={})
     assert config.secret_values() == []
+
+
+# --- which account a state file belongs to -----------------------------------
+
+
+def _grvt(account="acct-1", sub="0", env="testnet"):
+    return load_config(
+        data={
+            "grvt": {
+                "api_key": "k",
+                "private_key": "p",
+                "trading_account_id": account,
+                "sub_account_id": sub,
+                "env": env,
+            }
+        },
+        env={},
+    )
+
+
+def test_two_accounts_get_two_fingerprints():
+    """The whole point: the state file must be able to tell them apart.
+
+    Found on a real deploy (3 Dec 2026).  The trading account id in the
+    environment was swapped for another account's, and the bot read the peak
+    equity of the account before it - 29,405 against the new account's 100 -
+    and halted on its first tick for a 99.7% drawdown nobody had suffered.
+    """
+    assert _grvt("acct-1").account_fingerprint() != _grvt("acct-2").account_fingerprint()
+
+
+def test_a_sub_account_is_a_different_account():
+    assert _grvt(sub="0").account_fingerprint() != _grvt(sub="7").account_fingerprint()
+
+
+def test_testnet_and_production_are_different_accounts():
+    """Same id, other side of the exchange: the equity has nothing in common."""
+    assert _grvt(env="testnet").account_fingerprint() != _grvt(env="prod").account_fingerprint()
+
+
+def test_the_same_account_fingerprints_the_same_every_time():
+    assert _grvt().account_fingerprint() == _grvt().account_fingerprint()
+
+
+def test_the_fingerprint_does_not_carry_the_account_id():
+    """It goes in a file a dashboard reads, so it may not leak what it hashes."""
+    print_safe = _grvt("acct-1").account_fingerprint()
+    assert "acct-1" not in print_safe
+    assert len(print_safe) == 12
+    assert all(char in "0123456789abcdef" for char in print_safe)
+
+
+def test_a_run_with_no_credentials_has_no_account():
+    """Paper trades no account, so its state file belongs to nobody."""
+    assert load_config(env={}).account_fingerprint() == ""
+
+
+def test_the_other_venue_gets_its_own_fingerprint():
+    hyperliquid = load_config(data=HL_MINIMAL, env={})
+    assert hyperliquid.account_fingerprint() != _grvt().account_fingerprint()
+    assert len(hyperliquid.account_fingerprint()) == 12

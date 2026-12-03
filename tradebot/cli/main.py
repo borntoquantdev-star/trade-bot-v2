@@ -415,6 +415,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         log.info("halt cleared; the next run may trade again")
         return 0
 
+    if not paper and trades:
+        refusal = _state_is_this_accounts(engine, config, log)
+        if refusal is not None:
+            return refusal
+
     try:
         engine.start()
     except BrokerError as exc:
@@ -681,6 +686,42 @@ def _cleared(config: BotConfig, args: argparse.Namespace, log: logging.Logger) -
     log.error("not sent: %s. Nothing was sent to %s.", why, config.exchange)
     log.error("  run the check first (offline, seconds): %s", _command(args, "--check"))
     log.error("  it must say VERDICT  PASS; then this same command will start.")
+    return 2
+
+
+def _state_is_this_accounts(engine: Engine, config: BotConfig, log: logging.Logger) -> int | None:
+    """None if the state file describes this account; else the exit code.
+
+    The file holds a peak equity, today's starting equity and any halt, and
+    all three are one account's.  Point it at a second account and the risk
+    gate measures this account against another's history: on a real deploy
+    (3 Dec 2026) a 100 USDT account inherited a 29,405 peak and halted on its
+    first tick, reporting a 99.7% drawdown that nobody had suffered.
+
+    Refusing rather than quietly starting a new peak, because a reset that
+    happens by itself is also a way to launder a halt: switch the key to
+    another account, let the drawdown halt disappear, switch back.  A halt
+    must cost a person a deliberate act, and so must this.
+    """
+    mine = config.account_fingerprint()
+    theirs = engine.state.account
+    if not mine or not theirs or mine == theirs:
+        return None
+    path = engine.state_path
+    log.error(
+        "not sent: %s holds another account's history (%s, and this run trades %s). "
+        "Its peak equity and daily baseline were earned by that account, so the risk "
+        "gate would measure this one against numbers it never had.",
+        path,
+        theirs,
+        mine,
+    )
+    log.error("  keep it and let this account start its own:")
+    log.error("    mv %s %s", path, f"{path}.{theirs}" if path else "<state file>.old")
+    log.error(
+        "  --resume is not the answer here: it clears a halt and leaves the peak "
+        "equity in place, so the next tick halts again."
+    )
     return 2
 
 
