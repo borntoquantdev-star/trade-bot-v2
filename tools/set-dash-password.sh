@@ -35,6 +35,20 @@ fi
 
 # ให้ password.js เป็นคนตัดสินเรื่องความยาว เพื่อไม่ให้มีกฎสองที่ที่ขัดกันเอง
 HASH=$(printf '%s' "$FIRST" | node dashboard/password.js)
+
+# ตรวจว่า hash ที่ได้ยืนยันรหัสที่พิมพ์ไปจริง ก่อนจะเขียนทับของเดิม
+# ถ้าข้อนี้พลาด ของที่เสียคือทางเข้าของเจ้าของเอง
+printf '%s' "$FIRST" | HASH="$HASH" node -e '
+const {verifyPassword} = require("./dashboard/lib/auth.js");
+let input = "";
+process.stdin.on("data", (c) => { input += c; });
+process.stdin.on("end", () => {
+  if (!verifyPassword(input, process.env.HASH)) {
+    console.error("hash ที่ได้ยืนยันรหัสที่พิมพ์ไม่ได้ ไม่เขียนอะไรทั้งนั้น");
+    process.exit(1);
+  }
+});
+'
 unset FIRST SECOND
 
 ENV_FILE=config/dash.env
@@ -56,9 +70,20 @@ unset HASH
 echo "เขียน $ENV_FILE แล้ว (สิทธิ์ 600)"
 
 # รหัสถูกอ่านตอนคอนเทนเนอร์เกิด ฉะนั้นถ้ามันรันอยู่ต้องสร้างใหม่ ไม่ใช่แค่ restart
-if command -v docker >/dev/null && docker compose ps --services --filter status=running 2>/dev/null | grep -qx dash; then
+if command -v docker >/dev/null && docker compose --profile dash ps --services --filter status=running 2>/dev/null | grep -qx dash; then
   echo "สร้างคอนเทนเนอร์แดชบอร์ดใหม่ให้อ่านรหัสใหม่..."
+  # --force-recreate ไม่ใช่ความเรียบร้อย: ค่าตัวแปรถูกฝังตอนคอนเทนเนอร์เกิด
+  # restart เฉย ๆ จะรันต่อด้วยรหัสเก่าโดยไม่มีอะไรบอก
   docker compose --profile dash up -d --force-recreate dash
+
+  # ปิดท้ายด้วยการดูว่ามันขึ้นจริง · เซิร์ฟเวอร์ไม่ยอมสตาร์ทถ้า hash ที่ได้รับ
+  # อ่านไม่ออก ฉะนั้นถ้าตรงนี้ไม่ขึ้น แปลว่าค่าถูกทำให้เสียระหว่างทาง
+  sleep 3
+  if [ "$(docker inspect -f '{{.State.Running}}' trade-bot-dash-1 2>/dev/null)" != "true" ]; then
+    echo "คอนเทนเนอร์ไม่ขึ้น — log บอกว่า:" >&2
+    docker compose --profile dash logs --tail 8 dash >&2
+    exit 1
+  fi
 else
   echo "เปิดแดชบอร์ดด้วย:  docker compose --profile dash up -d"
 fi

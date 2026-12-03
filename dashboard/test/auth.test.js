@@ -30,6 +30,36 @@ test("รหัสถูกผ่าน รหัสผิดไม่ผ่า�
   assert.equal(Auth.verifyPassword("", HASH), false);
 });
 
+test("hash ต้องไม่มี $ เลย เพราะ docker compose จะกินมัน", () => {
+  // นี่คือบั๊กที่เสียเวลาไปครึ่งชั่วโมงบน VPS: รูปแบบมาตรฐานของ scrypt คั่นด้วย $
+  // compose อ่าน `$XNVfxde...` ในไฟล์ env เป็นชื่อตัวแปร แทนค่าว่างให้
+  // คอนเทนเนอร์จึงได้ hash พิการ แล้ว "ทุกรหัสใส่ไม่ผ่าน" โดยไม่มีอะไรฟ้อง
+  // เทสนี้ไม่ได้เรื่องความสวยงาม มันกันอาการที่วินิจฉัยยากที่สุดของด่านนี้
+  for (let i = 0; i < 20; i += 1) {
+    assert.ok(!Auth.hashPassword("รหัสอะไรก็ได้ 1234").includes("$"));
+  }
+});
+
+test("hash แบบเก่าที่คั่นด้วย $ ยังอ่านได้ ไฟล์ที่เขียนไว้แล้วจะไม่พัง", () => {
+  const salt = Buffer.from("saltของเดิม16");
+  const key = require("node:crypto")
+    .scryptSync("รหัสเดิมนะ", salt, 32, { N: 16384, r: 8, p: 1 })
+    .toString("base64");
+  const legacy = `scrypt$16384$8$1$${salt.toString("base64")}$${key}`;
+  assert.equal(Auth.verifyPassword("รหัสเดิมนะ", legacy), true);
+  assert.equal(Auth.verifyPassword("รหัสอื่น", legacy), false);
+});
+
+test("hash ที่ถูกกินไปบางส่วนถูกจับได้ ไม่ใช่กลายเป็นรหัสที่ไม่มีใครใส่ผ่าน", () => {
+  const good = Auth.hashPassword("รหัสที่ดีพอ 1234");
+  assert.equal(Auth.looksLikeHash(good), true);
+  // รูปร่างจริงที่ compose ทำไว้: salt หายไปทั้งก้อน
+  assert.equal(Auth.looksLikeHash("scrypt$16384$8$1==/hTq0qvQ8Yk="), false);
+  for (const bad of ["", "scrypt:16384:8:1::", "scrypt:16384:8:1:c2FsdA==:sั้น", null]) {
+    assert.equal(Auth.looksLikeHash(bad), false, `${bad}`);
+  }
+});
+
 test("hash ของรหัสเดียวกันสองครั้งไม่เหมือนกัน เพราะเกลือคนละตัว", () => {
   assert.notEqual(Auth.hashPassword(PASSWORD), Auth.hashPassword(PASSWORD));
   // แต่ทั้งคู่ต้องยืนยันรหัสเดิมได้
@@ -37,7 +67,7 @@ test("hash ของรหัสเดียวกันสองครั้ง
 });
 
 test("hash ที่อ่านไม่ออกไม่ใช่ประตูเปิด", () => {
-  for (const bad of ["", "x", "scrypt$1$2$3", "md5$1$8$1$aaa$bbb", null, undefined, 42]) {
+  for (const bad of ["", "x", "scrypt:1:2:3", "md5:1:8:1:aaa:bbb", null, undefined, 42]) {
     assert.equal(Auth.verifyPassword(PASSWORD, bad), false, `${bad}`);
   }
 });

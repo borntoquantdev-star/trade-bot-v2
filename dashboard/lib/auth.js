@@ -33,7 +33,16 @@ const MAX_DELAY_MS = 60 * 1000;
 // ไม่มีใครลองเลยสิบนาที = ลืมเรื่องเก่าทั้งหมด
 const FORGET_MS = 10 * 60 * 1000;
 
-/** เก็บรหัสเป็นข้อความบรรทัดเดียวที่พาพารามิเตอร์ของตัวเองไปด้วย */
+/** เก็บรหัสเป็นข้อความบรรทัดเดียวที่พาพารามิเตอร์ของตัวเองไปด้วย
+ *
+ * **คั่นด้วย `:` ไม่ใช่ `$` ซึ่งเป็นรูปแบบมาตรฐานของ scrypt** เพราะค่านี้ต้องเดินทาง
+ * ผ่าน `env_file` ของ docker compose และ **compose แปลง `$ชื่อ` เป็นค่าตัวแปร**
+ * hash ที่มี `$abc...` อยู่กลางจึงถูกกินหายไปเงียบ ๆ เหลือ hash พิการที่ไม่ตรงกับ
+ * รหัสอะไรเลย — เจอจริงบน VPS 3 ธ.ค. 2026 เสียเวลาไปครึ่งชั่วโมงกับคำถาม
+ * "ตั้งรหัสแล้วทำไมใส่ไม่ผ่าน" และมันฟลุ้คใช้ได้รอบแรกเพราะ salt รอบนั้นขึ้นต้น
+ * ด้วยตัวที่ compose ไม่นับเป็นชื่อตัวแปร
+ * `:` ไม่มีความหมายกับ compose และ base64 ไม่เคยมี `:` อยู่ในตัวอักษรของมัน
+ */
 function hashPassword(password, salt) {
   const use = salt || crypto.randomBytes(16);
   const key = crypto.scryptSync(password, use, SCRYPT.keylen, {
@@ -48,21 +57,39 @@ function hashPassword(password, salt) {
     SCRYPT.p,
     use.toString("base64"),
     key.toString("base64"),
-  ].join("$");
+  ].join(":");
+}
+
+/** แยกส่วนของ hash · รับทั้งแบบคั่น `:` (ของเรา) และ `$` (ที่เคยเขียนไว้)
+ *  คืน null เมื่ออ่านไม่ออก ซึ่งรวมถึง hash ที่ถูก compose กินไปบางส่วน */
+function parseHash(stored) {
+  if (typeof stored !== "string") return null;
+  const parts = stored.trim().split(stored.startsWith("scrypt:") ? ":" : "$");
+  if (parts.length !== 6 || parts[0] !== "scrypt") return null;
+  const [, n, r, p, salt, key] = parts;
+  if (![n, r, p].every((x) => /^[0-9]+$/.test(x))) return null;
+  // ของที่ถูกกินไปมักเหลือช่องว่าง ๆ หรือ base64 ที่สั้นผิดปกติ
+  if (!salt || !key || key.length < 40) return null;
+  return { n: Number(n), r: Number(r), p: Number(p), salt, key };
+}
+
+/** จริงเมื่อค่านี้เป็น hash ที่ใช้ได้ · ให้เซิร์ฟเวอร์ล้มตอนสตาร์ทได้แทนที่จะ
+ *  ปฏิเสธรหัสที่ถูกไปทั้งวันโดยไม่มีใครรู้ว่าทำไม */
+function looksLikeHash(stored) {
+  return parseHash(stored) !== null;
 }
 
 /** จริงเมื่อรหัสตรง · false เมื่อไม่ตรงหรือ hash อ่านไม่ออก ไม่โยน */
 function verifyPassword(password, stored) {
-  if (typeof stored !== "string") return false;
-  const parts = stored.split("$");
-  if (parts.length !== 6 || parts[0] !== "scrypt") return false;
-  const [, n, r, p, salt, expected] = parts;
+  const parsed = parseHash(stored);
+  if (!parsed) return false;
+  const { n, r, p, salt, key: expected } = parsed;
   let key;
   try {
     key = crypto.scryptSync(String(password), Buffer.from(salt, "base64"), SCRYPT.keylen, {
-      N: Number(n),
-      r: Number(r),
-      p: Number(p),
+      N: n,
+      r,
+      p,
     });
   } catch {
     return false;
@@ -212,6 +239,7 @@ module.exports = {
   SESSION_TTL_MS,
   createGate,
   hashPassword,
+  looksLikeHash,
   loginPage,
   parseCookies,
   readSession,

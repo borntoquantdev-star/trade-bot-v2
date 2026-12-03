@@ -337,7 +337,17 @@ function main() {
   // เพราะ compose ที่มี label ของ traefik ทำให้ขึ้นมาแล้วอยู่บนเน็ตทันที
   if (opts.requirePassword && !process.env.DASH_PASSWORD_HASH) {
     console.error("ไม่ยอมสตาร์ท: สั่ง --require-password ไว้แต่ไม่ได้ตั้ง DASH_PASSWORD_HASH");
-    console.error("ทำรหัสด้วย  node dashboard/password.js  แล้วใส่ไว้ใน config/dash.env");
+    console.error("ทำรหัสด้วย  bash tools/set-dash-password.sh");
+    process.exit(1);
+  }
+
+  // hash ที่อ่านไม่ออกคือ "ไม่มีรหัสไหนใส่ผ่าน" ซึ่งถ้าปล่อยให้สตาร์ทได้
+  // อาการจะเหมือนลืมรหัสของตัวเอง และไม่มีอะไรบอกว่าเกิดอะไรขึ้น
+  if (process.env.DASH_PASSWORD_HASH && !Auth.looksLikeHash(process.env.DASH_PASSWORD_HASH)) {
+    console.error("ไม่ยอมสตาร์ท: DASH_PASSWORD_HASH อ่านไม่ออก (ไม่ใช่ hash ที่สมบูรณ์)");
+    console.error("สาเหตุที่พบจริง: docker compose แปลง $ ในไฟล์ env เป็นค่าตัวแปร");
+    console.error("แล้วกิน hash แบบเก่าที่คั่นด้วย $ ไปบางส่วน");
+    console.error("ทำใหม่ด้วย  bash tools/set-dash-password.sh  จะได้แบบที่คั่นด้วย : ");
     process.exit(1);
   }
 
