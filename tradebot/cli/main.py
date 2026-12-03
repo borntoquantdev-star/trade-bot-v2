@@ -112,7 +112,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--close-at-end",
         action="store_true",
-        help="close the position when the run stops (after --iterations, or Ctrl+C)",
+        help="kept for older commands: closing at the end is what happens anyway",
+    )
+    parser.add_argument(
+        "--keep-position",
+        action="store_true",
+        help="end the run without closing the position (it will have no stop)",
     )
     parser.add_argument(
         "--runs-file",
@@ -473,12 +478,31 @@ def main(argv: Sequence[str] | None = None) -> int:
             if engine.state.halted
             else "stopped from the board" if engine.stopped_on_request else "finished"
         )
+        # Closing at the end is the default, and the reason is the stop.
+        # A stop in this template lives inside the loop - the strategy
+        # checks it against the price each tick - so a run that ends while
+        # holding something leaves that position with nothing watching it.
+        # On 3 December 2026 a stopped bot left 0.358 BTC open on a live
+        # account; thirty-four minutes later the price had taken 250 USDT
+        # and no stop had fired, because no loop was running to fire it.
+        #
         # Asked for up front, when the run was started, rather than with a
         # --yes at the end: the person chose this run and its ending in the
         # same command. Only on a normal return - after an exception the
         # broker's state is exactly what is in doubt.
-        if args.close_at_end:
-            closed = engine.flatten("run ended (--close-at-end)")
+        if args.keep_position:
+            held = engine.broker.fetch_positions(config.trading.symbol)
+            if held:
+                log.critical(
+                    "leaving %s open, as --keep-position asked. Its stop lived in "
+                    "this loop and the loop is ending: nothing is watching it now. "
+                    "Close it with `tradebot --config %s --live --close --yes`, or "
+                    "start the bot again.",
+                    ", ".join(f"{p.side.value} {p.qty} {p.symbol}" for p in held.values()),
+                    args.config,
+                )
+        else:
+            closed = engine.flatten("run ended")
             if closed is not None:
                 reason += " and closed the position"
         return code

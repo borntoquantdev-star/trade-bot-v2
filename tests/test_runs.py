@@ -170,12 +170,14 @@ def test_a_real_run_brackets_itself(tmp_path):
     assert [row["event"] for row in rows] == ["start", "end"]
     assert rows[0]["strategy"] == "random"
     assert rows[0]["mode"] == "paper", "no --live, so it was the simulator"
-    assert rows[1]["ticks"] == 2, "two iterations, two ticks"
-    assert rows[1]["reason"] == "finished"
+    # Two iterations, and a third recorded row if the run had to close
+    # something on the way out; this strategy may or may not be holding.
+    assert rows[1]["ticks"] in (2, 3), "two iterations, plus any closing row"
+    assert rows[1]["reason"].startswith("finished")
     assert rows[1]["first_equity"], "the run knows what it started with"
 
 
-# --- --close-at-end -----------------------------------------------------------
+# --- what happens to an open position when a run ends -----------------------------------------------------------
 
 
 def run_with(tmp_path, *extra):
@@ -210,26 +212,37 @@ def always_buy(monkeypatch):
     monkeypatch.setattr(random.Random, "random", lambda self: 0.1)
 
 
-def test_a_run_told_to_close_at_the_end_leaves_nothing_open(tmp_path, monkeypatch):
-    """The strategy opens on the first tick; the run then stops and must not
-    leave that position behind."""
+def test_a_run_closes_what_it_leaves_open(tmp_path, monkeypatch):
+    """A run that ends while holding something leaves it with no stop.
+
+    The stop in this template is the strategy checking the price each tick,
+    so it exists for exactly as long as the loop does.  On 3 December 2026 a
+    stopped bot left 0.358 BTC open on a live account and the price took 250
+    USDT from it over the next half hour with no stop to fire.  Closing at
+    the end is therefore the default, not a flag somebody has to remember.
+    """
     always_buy(monkeypatch)
-    code = run_with(tmp_path, "--iterations", "2", "--strategy", "random", "--close-at-end")
+    code = run_with(tmp_path, "--iterations", "2", "--strategy", "random")
     assert code == 0
     audit = lines(tmp_path / "audit.jsonl")
     assert any("order" in row for row in audit), "the run did open something"
-    last = audit[-1]
-    assert last.get("exit", {}).get("reason") == "run ended (--close-at-end)"
+    assert audit[-1].get("exit", {}).get("reason") == "run ended"
     end = lines(tmp_path / "runs.jsonl")[-1]
     assert end["reason"] == "finished and closed the position"
     assert end["exits"] >= 1
 
 
-def test_without_the_flag_the_position_is_left_as_it_was(tmp_path, monkeypatch):
-    """Unchanged behaviour unless asked: some lessons want to look at the
-    open position afterwards."""
+def test_keeping_the_position_is_allowed_but_never_quiet(tmp_path, monkeypatch):
+    """Some lessons want the position still there afterwards.
+
+    They can have it, and they are told in plain words what they now own: a
+    position whose stop has just stopped existing.
+    """
     always_buy(monkeypatch)
-    run_with(tmp_path, "--iterations", "2", "--strategy", "random")
+    run_with(tmp_path, "--iterations", "2", "--strategy", "random", "--keep-position")
     audit = lines(tmp_path / "audit.jsonl")
     assert any("order" in row for row in audit), "there was something to leave open"
     assert not any(row.get("exit", {}).get("reason", "").startswith("run ended") for row in audit)
+    shouted = (tmp_path / "bot.log").read_text(encoding="utf-8")
+    assert "nothing is watching it now" in shouted
+    assert "--close --yes" in shouted, "and how to deal with it"

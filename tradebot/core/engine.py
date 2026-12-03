@@ -24,7 +24,7 @@ import json
 import logging
 import time
 from collections import deque
-from collections.abc import Callable, Sized
+from collections.abc import Callable, Mapping, Sized
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -333,6 +333,7 @@ class Engine:
                 price = self.broker.fetch_mark_price(symbol)
                 equity = self.broker.fetch_equity()
                 positions = dict(self.broker.fetch_positions())
+                equity = self._mark_to_market(equity, price, positions)
             except BrokerAuthError as exc:
                 # Not a flaky read: the exchange will not accept us at all.
                 # Halt on the first one.  Trying again four more times is how
@@ -365,7 +366,7 @@ class Engine:
             state = PortfolioState(
                 equity=equity,
                 peak_equity=self.state.peak_equity,
-                realized_pnl_today=equity - self.state.day_start_equity,
+                pnl_today=equity - self.state.day_start_equity,
                 positions=positions,
                 halted=self.state.halted,
                 halt_reason=self.state.halt_reason,
@@ -684,6 +685,34 @@ class Engine:
             today,
         )
         self.resume()
+
+    def _mark_to_market(
+        self, equity: Decimal, price: Decimal, positions: Mapping[str, Position]
+    ) -> Decimal:
+        """What the account is worth right now, open positions included.
+
+        Every gate in :mod:`tradebot.risk` measures equity, so an exchange
+        whose equity only moves when a position closes leaves them blind to
+        the position that is losing money at this moment.  GRVT is such an
+        exchange: on 3 December 2026 a 0.358 BTC position went from 30 up to
+        250 down while the reported equity did not change by a cent, and the
+        drawdown switch sat there with nothing to see.  The only thing
+        watching was the strategy's own stop, which exists for as long as
+        the process does and no longer.
+
+        A broker that already carries open positions in its equity is left
+        alone, because adding it twice would be worse than not adding it.
+        Only the configured symbol is marked: it is the one price this tick
+        has, and inventing the others would be worse than leaving them out.
+        """
+        if getattr(self.broker, "equity_includes_unrealized", True):
+            return equity
+        held = positions.get(self.config.trading.symbol)
+        if held is None:
+            return equity
+        long = held.side.value == "buy"
+        move = price - held.entry_price if long else held.entry_price - price
+        return equity + move * held.qty
 
     def _roll_day(self, now: datetime, equity: Decimal, positions: Sized = ()) -> None:
         """Start a new daily loss budget at each midnight, Thai time."""

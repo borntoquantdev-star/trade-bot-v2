@@ -196,7 +196,11 @@ class PortfolioState:
 
     equity: Decimal
     peak_equity: Decimal
-    realized_pnl_today: Decimal = ZERO
+    #: Today's profit and loss, open positions included where the broker's
+    #: equity does not already carry them.  It was realised-only until a GRVT
+    #: account showed 3 December 2026 that a position can bleed 250 USDT
+    #: without moving the number every gate here reads.
+    pnl_today: Decimal = ZERO
     positions: Mapping[str, Position] = field(default_factory=dict)
     halted: bool = False
     halt_reason: str = ""

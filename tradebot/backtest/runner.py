@@ -319,7 +319,7 @@ def run_backtest(
         state = PortfolioState(
             equity=equity,
             peak_equity=peak_equity,
-            realized_pnl_today=equity - day_start_equity,
+            pnl_today=equity - day_start_equity,
             positions={held.order.symbol: held.position} if held else {},
             halted=False,
             halt_reason="",

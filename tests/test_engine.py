@@ -321,9 +321,11 @@ def test_a_new_day_resets_the_daily_budget(tmp_path):
     assert engine.state.day == "2026-11-04"
     broker._equity = D("9500")
     ticks["now"] = START + timedelta(days=1)
-    engine.tick()
+    result = engine.tick()
     assert engine.state.day == "2026-11-05"
-    assert engine.state.day_start_equity == D("9500")
+    # What the account is worth at that moment, which is the broker's balance
+    # plus the open position it is carrying - see Engine._mark_to_market.
+    assert engine.state.day_start_equity == result.equity
 
 
 def test_the_daily_budget_resets_at_midnight_thai_time_not_utc(tmp_path):
@@ -333,13 +335,13 @@ def test_the_daily_budget_resets_at_midnight_thai_time_not_utc(tmp_path):
     assert engine.state.day == "2026-11-04"
     broker._equity = D("9500")
     ticks["now"] = datetime(2026, 11, 4, 17, 0, tzinfo=timezone.utc)  # 00:00 in Bangkok
-    engine.tick()
+    midnight = engine.tick()
     assert engine.state.day == "2026-11-05"
-    assert engine.state.day_start_equity == D("9500")
+    assert engine.state.day_start_equity == midnight.equity
     broker._equity = D("9400")
     ticks["now"] = datetime(2026, 11, 5, 0, 30, tzinfo=timezone.utc)  # 07:30, old reset time
     engine.tick()
-    assert engine.state.day_start_equity == D("9500")
+    assert engine.state.day_start_equity == midnight.equity, "07:30 is not a new day"
 
 
 def test_peak_equity_only_goes_up(tmp_path):
@@ -721,7 +723,7 @@ def _blow_the_daily_budget(tmp_path):
 def test_a_daily_loss_halt_names_the_day_it_happened(tmp_path):
     engine, _, _ = _blow_the_daily_budget(tmp_path)
     assert engine.state.halt_day == "2026-11-04"
-    assert "realised loss on 2026-11-04" in engine.state.halt_reason
+    assert "loss on 2026-11-04" in engine.state.halt_reason
     assert "today" not in engine.state.halt_reason
 
 
@@ -1167,15 +1169,68 @@ def test_a_position_left_open_is_not_a_deposit(tmp_path):
     That is a profit the bot has to answer for, not money arriving, so the
     small-jump path is closed whenever the first tick finds a position.
     """
-    from tradebot.types import Position
+    from tradebot.types import Position, Side
 
     engine, _broker, _ticks = make_engine(tmp_path, equity=100)
     engine.state.day = trading_day(START)
     engine.state.day_start_equity = D("9000")
     engine.state.peak_equity = D("9000")
     engine.state.last_equity = D("9000")
-    held = Position(symbol=SYMBOL, side="buy", qty=D("1"), entry_price=D("100"))
+    held = Position(symbol=SYMBOL, side=Side.BUY, qty=D("1"), entry_price=D("100"))
 
     engine._roll_day(START, D("10000"), positions=(held,))
 
     assert engine.state.day_start_equity == D("9000"), "a gain it must answer for"
+
+
+def test_a_losing_open_position_is_in_the_equity_the_gates_read(tmp_path):
+    """Otherwise the kill switch cannot see the trade that is losing money.
+
+    GRVT reports an equity that only moves when a position closes, which on
+    3 December 2026 meant a position 250 USDT down left every gate reading
+    the same number it had read while that position was 30 up.
+    """
+    from tradebot.types import Position, Side
+
+    engine, broker, _ticks = make_engine(tmp_path, price=100, equity=D("1000"))
+    held = Position(symbol=SYMBOL, side=Side.BUY, qty=D("2"), entry_price=D("120"))
+    assert broker.equity_includes_unrealized is False, "the paper balance is realised-only"
+
+    marked = engine._mark_to_market(D("1000"), D("100"), {SYMBOL: held})
+
+    assert marked == D("960"), "1000 held, 40 lost on the open position"
+
+
+def test_a_short_is_marked_the_other_way(tmp_path):
+    from tradebot.types import Position, Side
+
+    engine, _broker, _ticks = make_engine(tmp_path, price=100, equity=D("1000"))
+    held = Position(symbol=SYMBOL, side=Side.SELL, qty=D("2"), entry_price=D("120"))
+
+    assert engine._mark_to_market(D("1000"), D("100"), {SYMBOL: held}) == D("1040")
+
+
+def test_an_exchange_that_already_counts_it_is_not_counted_twice(tmp_path):
+    """Most exchanges carry open positions in the equity they report.
+
+    Adding it again there would be worse than not adding it at all: the gates
+    would see double the loss and halt a bot that is fine.
+    """
+    from tradebot.types import Position, Side
+
+    engine, broker, _ticks = make_engine(tmp_path, price=100, equity=D("1000"))
+    broker.equity_includes_unrealized = True
+    held = Position(symbol=SYMBOL, side=Side.BUY, qty=D("2"), entry_price=D("120"))
+
+    assert engine._mark_to_market(D("1000"), D("100"), {SYMBOL: held}) == D("1000")
+
+
+def test_only_the_symbol_this_tick_priced_is_marked(tmp_path):
+    """A position in another market has no price here, and a guessed one
+    would be worse than leaving it out."""
+    from tradebot.types import Position, Side
+
+    engine, _broker, _ticks = make_engine(tmp_path, price=100, equity=D("1000"))
+    elsewhere = Position(symbol="ETH_USDT_Perp", side=Side.BUY, qty=D("2"), entry_price=D("120"))
+
+    assert engine._mark_to_market(D("1000"), D("100"), {"ETH_USDT_Perp": elsewhere}) == D("1000")

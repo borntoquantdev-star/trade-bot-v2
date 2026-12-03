@@ -402,6 +402,10 @@ class HyperliquidBroker:
         )
         return spec
 
+    #: Hyperliquid's accountValue is marginSummary's, which carries open
+    #: positions already - see :class:`~tradebot.brokers.base.Broker`.
+    equity_includes_unrealized = True
+
     def fetch_equity(self) -> Decimal:
         state = self._require_info().user_state(self.settings.account_address.reveal())
         return read_equity(state)

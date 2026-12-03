@@ -141,12 +141,12 @@ def risk_gate(
             f"limit {show(limits.max_drawdown * 100)}%)",
         )
 
-    # 3. Daily loss limit - realised losses booked today.
+    # 3. Daily loss limit - what today has cost so far, open trades included.
     daily_budget = state.equity * limits.max_daily_loss
-    if state.realized_pnl_today <= -daily_budget:
+    if state.pnl_today <= -daily_budget:
         return Reject(
             RejectCode.DAILY_LOSS_LIMIT,
-            f"realised loss on {trading_day(now)} {show(state.realized_pnl_today)} has reached "
+            f"loss on {trading_day(now)} {show(state.pnl_today)} has reached "
             f"the daily budget of -{show(daily_budget)}",
         )
 

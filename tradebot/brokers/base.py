@@ -65,6 +65,16 @@ class OrderReceipt:
 
 @runtime_checkable
 class Broker(Protocol):
+    #: Does :meth:`fetch_equity` already include the profit and loss of open
+    #: positions?  Most exchanges answer yes, so that is the default: adding
+    #: it again would count it twice.  A broker whose balance only moves when
+    #: a position closes says no, and the engine marks the account to market
+    #: itself - without which every risk gate is blind to a position that is
+    #: bleeding right now.  Measured on GRVT testnet, 3 December 2026: equity
+    #: read 10025.991964 with a position 250 USDT down, and 10025.991964 with
+    #: the same position 30 USDT up.
+    equity_includes_unrealized: bool = True
+
     """What the engine needs from an exchange."""
 
     name: str

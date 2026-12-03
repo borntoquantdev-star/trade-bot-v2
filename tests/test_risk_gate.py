@@ -174,7 +174,7 @@ def test_refuses_at_the_drawdown_kill_switch(limits, spec):
 
 
 def test_refuses_at_the_daily_loss_ceiling(limits, spec):
-    state = PortfolioState(equity=D("10000"), peak_equity=D("10000"), realized_pnl_today=D("-300"))
+    state = PortfolioState(equity=D("10000"), peak_equity=D("10000"), pnl_today=D("-300"))
     decision = gate(long_signal(), state, limits, spec)
     assert isinstance(decision, Reject)
     assert decision.code is RejectCode.DAILY_LOSS_LIMIT
@@ -319,7 +319,7 @@ def test_reports_the_most_serious_reason_first(limits, spec):
     broken = PortfolioState(
         equity=D("1"),
         peak_equity=D("10000"),
-        realized_pnl_today=D("-9999"),
+        pnl_today=D("-9999"),
         halted=True,
         halt_reason="kill switch",
     )

@@ -145,6 +145,9 @@ class PaperBroker:
             )
         return self._instrument
 
+    #: Only moves when a position closes - see :class:`~tradebot.brokers.base.Broker`.
+    equity_includes_unrealized = False
+
     def fetch_equity(self) -> Decimal:
         return self._equity
 

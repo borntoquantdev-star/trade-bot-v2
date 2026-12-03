@@ -436,6 +436,10 @@ class GrvtBroker:
         )
         return spec
 
+    #: GRVT's total_equity does not move with an open position - measured,
+    #: see :class:`~tradebot.brokers.base.Broker`.
+    equity_includes_unrealized = False
+
     def fetch_equity(self) -> Decimal:
         return read_equity(self._require_client().fetch_balance() or {})
 
