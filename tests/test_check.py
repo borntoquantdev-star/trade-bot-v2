@@ -386,3 +386,66 @@ def test_the_image_pins_utc():
     assert "TZ=UTC" in dockerfile.read_text(
         encoding="utf-8"
     ), "the image must pin UTC; see the comment above its ENV block"
+
+
+def _compose():
+    import yaml
+
+    path = Path(__file__).resolve().parents[1] / "docker-compose.yml"
+    return yaml.safe_load(path.read_text(encoding="utf-8"))["services"]["bot"]
+
+
+def test_compose_runs_the_same_command_railway_is_told_to_run():
+    """Two files describe one deploy, and they drift apart silently.
+
+    railway.toml carries the start command for Railway; docker-compose.yml
+    carries it for a VPS.  Nothing but this test stops somebody from fixing a
+    flag in one of them - a log path, a state path - and leaving the other
+    pointing somewhere else.  The paths are the part that matters: --log-file
+    has to land in the folder the build baked the clearance into, or a live
+    run refuses to start, and everything else has to land on the mount or a
+    halt does not survive a rebuild.
+    """
+    railway = Path(__file__).resolve().parents[1] / "railway.toml"
+    line = [
+        ln
+        for ln in railway.read_text(encoding="utf-8").splitlines()
+        if ln.startswith("startCommand")
+    ]
+    assert len(line) == 1, "railway.toml should state exactly one startCommand"
+    expected = line[0].split("=", 1)[1].strip().strip('"')
+    assert " ".join(_compose()["command"]) == expected
+
+
+def test_compose_does_not_let_the_host_restart_a_halted_bot():
+    """`no`, and quoted, because YAML reads the bare word as false.
+
+    Exit code 1 from this bot means it halted itself.  A host that restarts it
+    overrules the kill switch, which is the one thing the policy exists to
+    prevent - and `restart: no` without quotes is a boolean, which compose
+    rejects, so the quoting is load-bearing rather than tidy.
+    """
+    assert _compose()["restart"] == "no"
+
+
+def test_compose_keeps_the_keys_out_of_the_build():
+    """`docker compose build` must work on a machine that has no keys.
+
+    The build runs --check, which trades nothing and needs no credentials; CI
+    builds this image with no secret at all.  Written as ${GRVT_API_KEY:?...}
+    the variables would fail the build too, sending whoever ran it to debug
+    credentials that were never the problem.  env_file defers them to run time,
+    where a missing one is reported by the component that can name it: the bot.
+    """
+    service = _compose()
+    assert "env_file" in service
+    assert all(not str(value).startswith("${") for value in service.get("environment", {}).values())
+
+
+def test_compose_mounts_the_folder_the_state_file_is_written_to():
+    """A state file off the mount is a halt that a rebuild forgets."""
+    service = _compose()
+    command = service["command"]
+    state = command[command.index("--state-file") + 1]
+    targets = [entry.split(":")[1] for entry in service["volumes"]]
+    assert any(state.startswith(target.rstrip("/") + "/") for target in targets)

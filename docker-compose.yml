@@ -1,0 +1,102 @@
+# Running this bot on a VPS you own, with Docker Compose.
+#
+#   docker compose build          # the build runs `--check`; a failing strategy
+#                                 # means no image, which is the point
+#   docker compose up -d
+#   docker compose logs -f
+#
+# This file is the VPS answer to the two things railway.toml asks for and
+# Railway ignores: the start command, and a restart policy that does not
+# overrule the bot's own kill switch. Here both are honoured, because compose
+# reads this file at `up` time rather than treating it as a statement of
+# intent.
+#
+# The secrets are NOT in here. The four GRVT_* values come from a file named
+# .env sitting next to this one (compose reads it for ${...} substitution), or
+# from the Environment box if you are driving this through a panel such as
+# Hostinger's Docker Manager. Keep that file at mode 600 and edit it with an
+# editor, not with `echo`, which would leave the key in your shell history.
+
+services:
+  bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    # "no", quoted, and this is the line worth arguing about. Exit code 1 from
+    # this bot means it halted itself - a daily loss budget spent, a drawdown
+    # stop hit, a broker it could not agree with. `unless-stopped` or
+    # `on-failure` would restart it, which is the host overruling the kill
+    # switch. A halt is meant to need a person: add --resume for one run.
+    # Unquoted, YAML reads `no` as false and compose rejects it.
+    restart: "no"
+
+    environment:
+      # The image already pins this; compose can silently un-pin it, so it is
+      # repeated rather than assumed. Why it matters: the GRVT SDK reads the
+      # session cookie's expiry with '%Z' and then treats it as local time, so
+      # a host west of UTC believes an expired cookie is still fresh and the
+      # bot collects 401s until it halts. Measured 2026-12-02.
+      TZ: UTC
+
+    # The four GRVT_* values arrive this way rather than as ${...} above, and
+    # the difference is not style:
+    #   - env_file hands the file to the container without interpolating it
+    #     into this one, so the secrets stay in exactly one place on disk
+    #     instead of two. Note what it does NOT buy you, measured here:
+    #     `docker compose config` resolves env_file and PRINTS the values, so
+    #     that command's output is as sensitive as the file is - never paste
+    #     it into a chat or a worklog
+    #   - ${GRVT_API_KEY:?...} fails `docker compose build` as well, and the
+    #     build has no business needing a key: it runs `--check`, which trades
+    #     nothing. Being sent to debug credentials while building is a wrong
+    #     turn this file should not hand anybody
+    # A missing name is still caught, by the component that can name it: the
+    # bot refuses to start and says which ${...} in the config has no value.
+    # required: false is what keeps `build` working where there are no keys at
+    # all, such as CI. The path is the same config/.env that /bot:connect
+    # writes, so a VPS needs no second copy of the same four values.
+    env_file:
+      - path: config/.env
+        required: false
+
+    volumes:
+      # A plain directory on the host, which is the one thing a VPS does better
+      # than a managed volume: `ls` and `scp` both just work. What lives here
+      # is what the bot must not forget - above all state.json, which carries a
+      # halt it gave itself. Mount it before the first live run, not after:
+      # without it, `docker compose up` is how a halted bot quietly forgets it
+      # was halted.
+      #
+      # Not ./data, which is the repository's own folder of stored candles that
+      # the build reads. Pointing the bot's state at it would mix what the
+      # image needs to read with what the container writes, inside a tracked
+      # directory.
+      - ./var/data:/data
+
+    # Copied from railway.toml's startCommand. The paths are not decoration:
+    # --log-file points into /app/proof because a live run reads its `--check`
+    # clearance from the folder its log file is in, and the image bakes the
+    # report into /app/proof. Everything else goes to /data so it survives a
+    # rebuild.
+    command:
+      - tradebot
+      - --live
+      - --config
+      - config/testnet.yaml
+      - --log-file
+      - /app/proof/tradebot.log
+      - --state-file
+      - /data/state.json
+      - --audit-file
+      - /data/audit.jsonl
+      - --runs-file
+      - /data/runs.jsonl
+      - --trace-file
+      - /data/trace.jsonl
+      - --stop-file
+      - /data/stop.request
+
+    # The bot listens on no port. There is no healthcheck here on purpose: a
+    # healthcheck that restarts a halted bot is the restart policy argument
+    # again, wearing a different hat.
