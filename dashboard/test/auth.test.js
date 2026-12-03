@@ -85,32 +85,45 @@ test("กุญแจเซ็นคนละตัวอ่านตั๋ว�
   assert.equal(mine.allows(req(`tradebot_dash=${token}`), 0), false);
 });
 
-test("รหัสผิดห้าครั้งแล้วล็อก และล็อกแม้รหัสจะถูกในครั้งที่หก", () => {
+test("สามครั้งแรกไม่ต้องรอ แล้วเวลารอเพิ่มเป็นเท่าตัว ชนเพดานหนึ่งนาที", () => {
   const g = gate(0);
-  for (let i = 0; i < Auth.MAX_TRIES; i += 1) {
+  const waits = [];
+  for (let i = 0; i < 10; i += 1) {
     assert.equal(g.login("ผิด", "9.9.9.9", 0), null);
+    waits.push(g.waitFor("9.9.9.9", 0));
   }
-  assert.equal(g.locked("9.9.9.9", 0), true);
-  assert.equal(g.login(PASSWORD, "9.9.9.9", 0), null, "ล็อกแล้วรหัสถูกก็ยังไม่ให้เข้า");
-  // ที่อื่นไม่ถูกล็อกไปด้วย
-  assert.equal(g.locked("8.8.8.8", 0), false);
-  assert.ok(g.login(PASSWORD, "8.8.8.8", 0));
+  assert.deepEqual(waits.slice(0, 3), [0, 0, 0], "มนุษย์พิมพ์ผิดสองสามทีเป็นเรื่องปกติ");
+  assert.deepEqual(waits.slice(3, 8), [2000, 4000, 8000, 16000, 32000]);
+  assert.deepEqual(waits.slice(8), [Auth.MAX_DELAY_MS, Auth.MAX_DELAY_MS]);
 });
 
-test("ล็อกแล้วรอครบเวลาก็ลองใหม่ได้", () => {
+test("รหัสที่ถูกเข้าได้เสมอ ไม่ว่าก่อนหน้านี้จะผิดมากี่ครั้ง", () => {
+  // นี่คือสิ่งที่ของเดิมทำพลาด: มันล็อกเจ้าของออกจากของตัวเอง
+  // โดยไม่ได้กันคนเดารหัสเพิ่มเลย เพราะคนเดาไม่ได้ถือรหัสที่ถูกอยู่แล้ว
   const g = gate(0);
-  for (let i = 0; i < Auth.MAX_TRIES; i += 1) g.login("ผิด", "9.9.9.9", 0);
-  assert.equal(g.locked("9.9.9.9", Auth.LOCKOUT_MS), false);
-  assert.ok(g.login(PASSWORD, "9.9.9.9", Auth.LOCKOUT_MS + 1));
+  for (let i = 0; i < 20; i += 1) g.login("ผิด", "9.9.9.9", 0);
+  assert.ok(g.login(PASSWORD, "9.9.9.9", 0));
+});
+
+test("การเดาของที่มาหนึ่งไม่ถ่วงคำตอบของที่มาอื่น", () => {
+  const g = gate(0);
+  for (let i = 0; i < 10; i += 1) g.login("ผิด", "9.9.9.9", 0);
+  assert.equal(g.waitFor("8.8.8.8", 0), 0);
+  assert.ok(g.login(PASSWORD, "8.8.8.8", 0));
 });
 
 test("เข้าได้แล้วตัวนับการเดารหัสถูกล้าง", () => {
   const g = gate(0);
-  g.login("ผิด", "7.7.7.7", 0);
-  g.login("ผิด", "7.7.7.7", 0);
+  for (let i = 0; i < 6; i += 1) g.login("ผิด", "7.7.7.7", 0);
+  assert.ok(g.waitFor("7.7.7.7", 0) > 0);
   assert.ok(g.login(PASSWORD, "7.7.7.7", 0));
-  for (let i = 0; i < Auth.MAX_TRIES - 1; i += 1) g.login("ผิด", "7.7.7.7", 0);
-  assert.equal(g.locked("7.7.7.7", 0), false, "ถ้าตัวนับไม่ถูกล้างตรงนี้จะล็อกแล้ว");
+  assert.equal(g.waitFor("7.7.7.7", 0), 0, "ถ้าตัวนับไม่ถูกล้างตรงนี้จะยังถ่วงอยู่");
+});
+
+test("เงียบไปสิบนาทีแล้วเริ่มนับใหม่", () => {
+  const g = gate(0);
+  for (let i = 0; i < 10; i += 1) g.login("ผิด", "9.9.9.9", 0);
+  assert.equal(g.waitFor("9.9.9.9", Auth.FORGET_MS), 0);
 });
 
 test("คุกกี้ปิด javascript และข้ามเว็บไซต์เสมอ และใส่ Secure เฉพาะบน https", () => {
@@ -133,7 +146,8 @@ test("หน้าใส่รหัสไม่บอกอะไรกับ�
   // CSS มีตัวเลขของตัวเอง (360px) ที่ห้ามมีคือข้อมูลบัญชี
   assert.doesNotMatch(page, /equity|ทุน|halt|BTC|USDT|[0-9]+\.[0-9]+/i);
   assert.match(Auth.loginPage({ failed: true }), /รหัสไม่ถูกต้อง/);
-  assert.match(Auth.loginPage({ locked: true }), /15 นาที/);
+  // บอกตรง ๆ ว่าช้าลงเท่าไหร่ ไม่ใช่ปิดประตูแล้วไม่บอกว่าเมื่อไหร่จะเปิด
+  assert.match(Auth.loginPage({ failed: true, wait: 8000 }), /8 วินาที/);
 });
 
 test("อ่านคุกกี้ที่มีหลายตัวและมีเครื่องหมายเท่ากับในค่าได้", () => {

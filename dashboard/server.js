@@ -285,13 +285,17 @@ function guard(req, res, gate) {
       const password = new URLSearchParams(body).get("password") || "";
       const token = gate.login(password, who);
       if (!token) {
-        const locked = gate.locked(who);
-        // 401 ไม่ใช่ 200 เพราะ log ของ proxy ควรเห็นว่ามีคนใส่รหัสผิด
-        res.writeHead(locked ? 429 : 401, {
-          "content-type": MIME[".html"],
-          "cache-control": "no-store",
-        });
-        res.end(Auth.loginPage({ failed: !locked, locked }));
+        // ถ่วงคำตอบ ไม่ปฏิเสธการลอง · การยิงรัวจึงช้าลงเรื่อย ๆ
+        // ขณะที่คนที่พิมพ์ผิดรอไม่กี่วินาทีแล้วลองต่อได้
+        const wait = gate.waitFor(who);
+        setTimeout(() => {
+          // 401 ไม่ใช่ 200 เพราะ log ของ proxy ควรเห็นว่ามีคนใส่รหัสผิด
+          res.writeHead(401, {
+            "content-type": MIME[".html"],
+            "cache-control": "no-store",
+          });
+          res.end(Auth.loginPage({ failed: true, wait }));
+        }, wait).unref?.();
         return;
       }
       res.writeHead(303, {

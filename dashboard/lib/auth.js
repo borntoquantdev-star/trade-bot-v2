@@ -20,8 +20,18 @@ const crypto = require("node:crypto");
 const SCRYPT = Object.freeze({ N: 16384, r: 8, p: 1, keylen: 32 });
 const COOKIE = "tradebot_dash";
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
-const MAX_TRIES = 5;
-const LOCKOUT_MS = 15 * 60 * 1000;
+
+// การเดารหัสถูกเบรกด้วย "รอนานขึ้นเรื่อย ๆ" ไม่ใช่ "ล็อกเป็นสิบนาที"
+// ของเดิมคือผิด 5 ครั้งแล้วล็อก 15 นาที ซึ่งในการใช้จริงลงโทษเจ้าของเครื่อง
+// มากกว่าคนเดา: เจ้าของพิมพ์ผิดห้าทีก็เข้าบ้านตัวเองไม่ได้ครึ่งชั่วโมง
+// ขณะที่สคริปต์เดารหัสไม่สนใจว่าจะต้องรอ เพราะมันไม่ได้นั่งรอ
+// แบบนี้มนุษย์ที่พิมพ์ผิดเสียเวลาไม่กี่วินาที แต่การยิงรัวตายสนิทเพราะ
+// ครั้งที่สิบขึ้นไปได้คำตอบละหนึ่งนาที และ traefik จำกัดความถี่อีกชั้น
+const FREE_TRIES = 3;
+const DELAY_STEP_MS = 2000;
+const MAX_DELAY_MS = 60 * 1000;
+// ไม่มีใครลองเลยสิบนาที = ลืมเรื่องเก่าทั้งหมด
+const FORGET_MS = 10 * 60 * 1000;
 
 /** เก็บรหัสเป็นข้อความบรรทัดเดียวที่พาพารามิเตอร์ของตัวเองไปด้วย */
 function hashPassword(password, salt) {
@@ -93,12 +103,13 @@ function parseCookies(header) {
 }
 
 /** หน้าใส่รหัส · ไม่มีชื่อบัญชี ไม่มีตัวเลข ไม่มีอะไรที่ยังไม่ได้ล็อกอินก็อ่านได้ */
-function loginPage({ failed = false, locked = false } = {}) {
-  const message = locked
-    ? "ใส่ผิดหลายครั้งเกินไป รอ 15 นาทีแล้วลองอีกครั้ง"
-    : failed
-      ? "รหัสไม่ถูกต้อง"
-      : "";
+function loginPage({ failed = false, wait = 0 } = {}) {
+  const seconds = Math.ceil(wait / 1000);
+  const message = failed
+    ? seconds > 0
+      ? `รหัสไม่ถูกต้อง · ลองใหม่ได้เลย (ครั้งถัดไปจะตอบช้าลง ${seconds} วินาที)`
+      : "รหัสไม่ถูกต้อง"
+    : "";
   return `<!doctype html>
 <html lang="th"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -137,8 +148,7 @@ function createGate({ hash, secret, now = Date.now } = {}) {
 
   function state(who, at) {
     const row = tries.get(who);
-    // >= เพราะหน้าเว็บบอกว่า "รอ 15 นาที" ครบ 15 นาทีพอดีต้องเข้าได้
-    if (!row || at - row.last >= LOCKOUT_MS) return { count: 0, last: 0 };
+    if (!row || at - row.last >= FORGET_MS) return { count: 0, last: 0 };
     return row;
   }
 
@@ -146,8 +156,13 @@ function createGate({ hash, secret, now = Date.now } = {}) {
     /** ไม่ได้ตั้งรหัส = ไม่มีด่าน และนั่นคือค่าตั้งต้นของการรันในเครื่อง */
     required: Boolean(hash),
 
-    locked(who, at = now()) {
-      return state(who, at).count >= MAX_TRIES;
+    /** ต้องถ่วงคำตอบของที่มานี้นานเท่าไหร่ (ms) · 0 = ตอบได้เลย
+     *  ไม่มีสถานะ "เข้าไม่ได้" อีกแล้ว มีแต่ "ตอบช้าลง" */
+    waitFor(who, at = now()) {
+      const { count } = state(who, at);
+      if (count <= FREE_TRIES) return 0;
+      const steps = count - FREE_TRIES - 1;
+      return Math.min(DELAY_STEP_MS * 2 ** steps, MAX_DELAY_MS);
     },
 
     /** จริงเมื่อคำขอนี้มีตั๋วที่ใช้ได้ */
@@ -156,9 +171,10 @@ function createGate({ hash, secret, now = Date.now } = {}) {
       return readSession(secret, parseCookies(req.headers?.cookie)[COOKIE], at);
     },
 
-    /** คืนตั๋วเมื่อรหัสถูก · null เมื่อผิดหรือถูกล็อกอยู่ */
+    /** คืนตั๋วเมื่อรหัสถูก · null เมื่อผิด
+     *  รหัสถูกเข้าได้เสมอ ไม่ว่าก่อนหน้านี้จะผิดมากี่ครั้ง — การปฏิเสธรหัสที่ถูก
+     *  คือการล็อกเจ้าของออกจากของตัวเอง ซึ่งไม่ได้กันคนเดารหัสเพิ่มเลย */
     login(password, who, at = now()) {
-      if (this.locked(who, at)) return null;
       if (!verifyPassword(password, hash)) {
         const row = state(who, at);
         tries.set(who, { count: row.count + 1, last: at });
@@ -190,8 +206,9 @@ function createGate({ hash, secret, now = Date.now } = {}) {
 
 module.exports = {
   COOKIE,
-  LOCKOUT_MS,
-  MAX_TRIES,
+  FORGET_MS,
+  FREE_TRIES,
+  MAX_DELAY_MS,
   SESSION_TTL_MS,
   createGate,
   hashPassword,
