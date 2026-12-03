@@ -556,17 +556,54 @@ def test_the_board_is_published_on_the_port_it_listens_on():
     assert published == service["environment"]["PORT"]
 
 
-def test_logging_in_on_the_boards_host_reaches_the_gate_not_the_board():
+def test_logging_in_reaches_the_gate_and_not_the_board():
     """Without this router /login hits the board, which serves no login page.
 
-    The gate's own rule covers every path of that host, so the login route
-    has to outrank it - a priority that is only correct while it is higher.
+    The board's rule covers every path of both hosts, so the login route has
+    to outrank it - a priority that is only correct while it is higher.
     """
-    labels = _labels("board")
-    rule = labels["traefik.http.routers.tradebot-board-login.rule"]
+    labels = _labels("dash")
+    rule = labels["traefik.http.routers.tradebot-gate.rule"]
     assert "/login" in rule and "/logout" in rule
-    assert labels["traefik.http.routers.tradebot-board-login.service"] == "tradebot-dash"
-    assert int(labels["traefik.http.routers.tradebot-board-login.priority"]) > 1
+    assert labels["traefik.http.routers.tradebot-gate.service"] == "tradebot-dash"
+    board_priority = int(_labels("board").get("traefik.http.routers.tradebot-board.priority", 1))
+    assert int(labels["traefik.http.routers.tradebot-gate.priority"]) > board_priority
+
+
+def test_the_board_is_what_both_addresses_show():
+    """The old address shows the new page: that is what replacing it means.
+
+    Leaving bot-dash on the two-tab page is how a team ends up reading the
+    old dashboard for a month without knowing a better one exists.
+    """
+    rule = _labels("board")["traefik.http.routers.tradebot-board.rule"]
+    assert "bot-dash.srv1427881.hstgr.cloud" in rule
+    assert "board.srv1427881.hstgr.cloud" in rule
+
+
+def test_the_gate_is_not_published_as_a_page_of_its_own():
+    """It serves a login form and an auth check, and nothing else publicly.
+
+    A router on the gate would put the two-tab page back on the internet
+    beside the board, which is one more thing to keep safe for no gain.
+    """
+    routers = {
+        key.split(".")[3] for key in _labels("dash") if key.startswith("traefik.http.routers.")
+    }
+    assert routers == {"tradebot-gate"}
+
+
+def test_guessing_the_password_is_rate_limited_where_guessing_happens():
+    """The limit has to sit on the route that accepts /login.
+
+    It used to sit on the gate's page router; that router is gone, and a
+    limit on a route nobody can reach protects nothing.
+    """
+    labels = _labels("dash")
+    middlewares = labels["traefik.http.routers.tradebot-gate.middlewares"].split(",")
+    assert any(
+        labels.get(f"traefik.http.middlewares.{name}.ratelimit.average") for name in middlewares
+    )
 
 
 def test_the_board_cannot_read_the_trading_keys():
