@@ -15,7 +15,7 @@ from tradebot.brokers.base import BrokerAuthError, BrokerError
 from tradebot.brokers.paper import PaperBroker, fixed_price, price_series, random_walk
 from tradebot.cli.main import _state_is_this_accounts
 from tradebot.core.config import load_config
-from tradebot.core.engine import Engine, EngineState, TickResult
+from tradebot.core.engine import Engine, EngineState, TickResult, trading_day
 from tradebot.money import D
 from tradebot.strategies.base import MarketView, Strategy
 from tradebot.types import RejectCode, Signal
@@ -1042,3 +1042,97 @@ def test_a_state_file_written_before_this_guard_is_adopted_not_refused(tmp_path)
     assert _state_is_this_accounts(engine, config, logging.getLogger("tradebot")) is None
     engine.start()
     assert EngineState.load(state).account == config.account_fingerprint()
+
+
+def test_a_deposit_shifts_the_days_baseline_instead_of_passing_as_profit(tmp_path):
+    """Money arriving is not a winning day, and must not buy a bigger budget.
+
+    This is the 3 December 2026 run: an account topped up from 100 to 10,000
+    with the day's baseline still reading 100.  A 3% daily budget was then 3
+    USDT measured against an account holding 10,000, so the gate that should
+    have stopped the run at -300 could never fire at all.
+    """
+    engine, _broker, _ticks = make_engine(tmp_path, equity=100)
+    engine.state.day = trading_day(START)
+    engine.state.day_start_equity = D("100")
+    engine.state.peak_equity = D("100")
+    engine.state.last_equity = D("90")  # the day is 10 down before the top-up
+
+    engine._roll_day(START, D("10090"))
+
+    assert engine.state.day_start_equity == D("10100"), "baseline moved by the 10000"
+    assert engine.state.peak_equity == D("10100"), "the drawdown peak moved with it"
+    assert D("10090") - engine.state.day_start_equity == D(
+        "-10"
+    ), "the day is still 10 down: a deposit does not erase the morning's loss"
+
+
+def test_the_drawdown_floor_keeps_its_distance_across_a_deposit(tmp_path):
+    """The kill switch must mean the same thing before and after the money.
+
+    Without the shift the peak stays where it was and the floor sits far
+    below the new equity, which turns a 10% kill switch into no kill switch.
+    """
+    engine, _broker, _ticks = make_engine(tmp_path, equity=100)
+    engine.state.day = trading_day(START)
+    engine.state.peak_equity = D("100")
+    engine.state.day_start_equity = D("100")
+    engine.state.last_equity = D("100")
+
+    engine._roll_day(START, D("10100"))
+
+    floor = engine.state.peak_equity * D("0.9")
+    assert floor == D("9090"), "10% below the account as it stands now"
+
+
+def test_an_ordinary_winning_tick_is_not_mistaken_for_a_deposit(tmp_path):
+    """A 10% tick is a good trade, not a transfer, and must not move anything."""
+    engine, _broker, _ticks = make_engine(tmp_path, equity=100)
+    engine.state.day = trading_day(START)
+    engine.state.day_start_equity = D("100")
+    engine.state.peak_equity = D("100")
+    engine.state.last_equity = D("100")
+
+    engine._roll_day(START, D("110"))
+
+    assert engine.state.day_start_equity == D("100")
+    assert engine.state.peak_equity == D("100")
+
+
+def test_money_leaving_still_counts_as_a_loss(tmp_path):
+    """A withdrawal looks exactly like a drawdown, and is left to halt.
+
+    A bot that explains its own losses away has no kill switch.  Only money
+    arriving is handled on its own; money leaving waits for a human.
+    """
+    engine, _broker, _ticks = make_engine(tmp_path, equity=100)
+    engine.state.day = trading_day(START)
+    engine.state.day_start_equity = D("10000")
+    engine.state.peak_equity = D("10000")
+    engine.state.last_equity = D("10000")
+
+    engine._roll_day(START, D("100"))
+
+    assert engine.state.day_start_equity == D("10000"), "the gates still see the fall"
+    assert engine.state.peak_equity == D("10000")
+
+
+def test_a_deposit_made_while_the_bot_was_off_is_still_a_deposit(tmp_path):
+    """The equity of the last tick outlives the process, so the first tick
+    after a restart can tell a top-up from a night of trading."""
+    state = tmp_path / "state.json"
+    EngineState(
+        day=trading_day(START),
+        day_start_equity=D("100"),
+        peak_equity=D("100"),
+        last_equity=D("100"),
+    ).save(state)
+
+    reloaded = EngineState.load(state)
+    assert reloaded.last_equity == D("100"), "it survives the restart"
+
+    engine, _broker, _ticks = make_engine(tmp_path, equity=100)
+    engine.state = reloaded
+    engine._roll_day(START, D("10100"))
+
+    assert engine.state.day_start_equity == D("10100")

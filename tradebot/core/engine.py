@@ -57,6 +57,13 @@ TRACE_ROTATE_BYTES = 64 * 1024 * 1024
 AUDIT_ROTATE_BYTES = 32 * 1024 * 1024
 
 
+#: How far equity has to jump in a single tick before it is money arriving
+#: rather than trading.  Ticks are seconds apart and this bot caps exposure
+#: at 5x equity, so a 20% jump would need a 4% price move between two ticks
+#: with the account all-in; a deposit is the likelier reading by far.
+DEPOSIT_JUMP = D("1.2")
+
+
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -81,6 +88,10 @@ class EngineState:
     #: daily baseline, and the risk gate reports a loss that never happened.
     #: Empty on a paper state file, which belongs to no account.
     account: str = ""
+    #: The equity the last tick saw, so the next one can tell trading apart
+    #: from money arriving.  A deposit is not profit and a withdrawal is not
+    #: a loss, but both move equity, and every risk gate here measures equity.
+    last_equity: Decimal = ZERO
     #: Which modules this bot is running, written at start-up.
     #:
     #: Not state that has to survive a restart - it is rewritten every time
@@ -109,6 +120,7 @@ class EngineState:
             halt_day=str(raw.get("halt_day", "")),
             sent_order_ids=list(raw.get("sent_order_ids", []))[-500:],
             account=str(raw.get("account", "")),
+            last_equity=D(raw.get("last_equity", 0)),
             strategy_module=str(raw.get("strategy_module", "")),
             broker_module=str(raw.get("broker_module", "")),
         )
@@ -126,6 +138,7 @@ class EngineState:
             "halt_day": self.halt_day,
             "sent_order_ids": self.sent_order_ids[-500:],
             "account": self.account,
+            "last_equity": format(self.last_equity, "f"),
             "strategy_module": self.strategy_module,
             "broker_module": self.broker_module,
         }
@@ -682,6 +695,42 @@ class Engine:
         self._lift_daily_halt(today)
         if self.state.peak_equity <= ZERO:
             self.state.peak_equity = equity
+        self._shift_baselines_on_deposit(equity)
+        self.state.last_equity = equity
+
+    def _shift_baselines_on_deposit(self, equity: Decimal) -> None:
+        """Move the day's baseline and the peak by money that arrived.
+
+        Every gate here measures equity, and a deposit moves equity without
+        anybody trading.  Left alone it makes the daily budget meaningless:
+        on 3 December 2026 a live account was topped up from 100 to 10,000
+        with the day's baseline still reading 100, so a 3% daily budget was
+        3 USDT measured against an account holding 10,000 - it could never
+        fire.  The drawdown kill switch caught the run instead, 1,000 USDT
+        later, which is the expensive gate doing the cheap gate's job.
+
+        The baselines are *shifted* by the amount that arrived, not reset to
+        it: a day already 50 down stays 50 down after a deposit, and the
+        drawdown floor keeps exactly the distance it had.
+
+        Only upward jumps are handled.  A withdrawal looks like a loss, and
+        a bot that talks itself out of a loss is a bot with no kill switch -
+        so money leaving still halts, and a human decides.
+        """
+        last = self.state.last_equity
+        if last <= ZERO or equity <= last * DEPOSIT_JUMP:
+            return
+        arrived = equity - last
+        self.state.day_start_equity += arrived
+        self.state.peak_equity += arrived
+        self.log.warning(
+            "equity jumped %s to %s in one tick: treating it as money arriving, "
+            "not profit - the day's baseline is now %s and the peak %s",
+            arrived,
+            equity,
+            self.state.day_start_equity,
+            self.state.peak_equity,
+        )
 
     def _view(self) -> dict[str, str] | None:
         """What the strategy was watching this tick, for the board to draw.

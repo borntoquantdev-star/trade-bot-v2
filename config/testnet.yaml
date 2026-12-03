@@ -21,7 +21,11 @@ trading:
   timeframe: "1m"
   warmup_candles: 60
   loop_interval: 5
-  strategy: "ping_pong"
+  # ma_cross ไม่ใช่ ping_pong · ping_pong มีไว้ให้ดูเครื่องทำงาน ระยะที่มันกิน
+  # เล็กกว่าค่าธรรมเนียม มันจึงขาดทุนโดยการออกแบบ — วัดมาแล้ว 3 ธ.ค. 2026:
+  # 77 ไม้ใน 79 นาที ทุน 10,000.69 → 8,982.91 (−1,017.78) จนด่าน drawdown สั่งหยุด
+  # ไฟล์นี้ต่อกับบัญชีที่มีเงินอยู่จริง จึงควรเป็นกฎจริง · อยากดู ping_pong ให้ใช้ config/demo.yaml
+  strategy: "ma_cross"
 
 risk:
   # เล็กที่สุดเท่าที่ยังผ่านขั้นต่ำของตลาด: BTC_USDT_Perp มี min_notional = 100 USDT
