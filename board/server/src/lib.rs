@@ -22,7 +22,7 @@
 //! never holds an order, a signature or a private key in memory.
 
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -93,6 +93,21 @@ pub struct Settings {
 }
 
 /// GRVT's public market-data REST root for an environment name.
+/// Go out over IPv4, by binding a v4 source address.
+///
+/// An exchange api key can be tied to an address, and the address the owner
+/// types into that box is the v4 one they were shown. A host with both
+/// stacks will happily take the v6 route to a dual-stack endpoint, and then
+/// the exchange answers `{"error":"IP is not whitelisted"}` about an address
+/// nobody has ever seen: measured on 3 December 2026, where the same key and
+/// the same request were 403 over v6 and 200 over v4 from one machine.
+///
+/// Binding `0.0.0.0` picks the right v4 source on its own; it only rules out
+/// the v6 one.
+fn egress() -> IpAddr {
+    IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+}
+
 pub fn market_data_rest(grvt_env: &str) -> &'static str {
     match grvt_env {
         "prod" | "mainnet" => "https://market-data.grvt.io",
@@ -118,6 +133,7 @@ pub fn build_router(settings: Settings, bound: SocketAddr) -> anyhow::Result<Rou
         market_data_rest: market_data_rest(&settings.grvt_env).to_string(),
         http: reqwest::Client::builder()
             .user_agent("tradebot-board")
+            .local_address(egress())
             .build()?,
         account: settings.account.clone(),
     };
@@ -270,3 +286,22 @@ async fn audit(State(config): State<Config>) -> Result<Json<serde_json::Value>, 
 #[cfg(test)]
 #[path = "lib_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod egress_tests {
+    use super::*;
+
+    #[test]
+    fn the_board_goes_out_over_the_address_a_whitelist_was_written_for() {
+        let bound = egress();
+
+        assert!(
+            bound.is_ipv4(),
+            "v6 is what 'IP is not whitelisted' was about"
+        );
+        assert!(
+            bound.is_unspecified(),
+            "the host still picks which v4 address"
+        );
+    }
+}
