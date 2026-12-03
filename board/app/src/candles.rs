@@ -100,6 +100,11 @@ pub struct History {
     /// outside it (the fall-back to the public feed) can be timed too.
     clock: f64,
     limit: usize,
+    /// The bar for the period the market is in right now, built from the
+    /// live price while neither the store nor the feed has that bar yet.
+    /// Kept between frames so its high and low are the ones this period
+    /// really traded, not the last price repeated.
+    forming: Option<Candle>,
     /// Set once the store has been tried and came back empty, so the public
     /// feed is asked exactly once per instrument rather than every frame.
     fell_back: bool,
@@ -129,6 +134,7 @@ impl Default for History {
             sent_at: None,
             clock: 0.0,
             limit: 400,
+            forming: None,
             fell_back: false,
             due: 0.0,
         }
@@ -315,30 +321,94 @@ impl History {
         Some(last - before)
     }
 
-    /// The bars to draw, with the live price folded into the newest one.
+    /// Keep a bar for the period the market is in now.
     ///
-    /// The store only gains a bar when the bot downloads again, so without
-    /// this the right-hand edge of the chart would sit still while the market
-    /// moved - the one thing a live chart must not do.
+    /// The store gains a bar only when the bot downloads again, and a kline
+    /// feed hands over bars that have closed, so between one bar and the
+    /// next there is a period with no bar at all. Leaving it empty is honest
+    /// but useless: the right-hand edge stops at the last closed minute
+    /// while the market trades on, which is what a chart is for.
     ///
-    /// **Only into a bar the market is still trading.** Folding today's price
-    /// into a bar that closed is not a late update, it is one candle drawn
-    /// across everything that happened in between: on 3 December 2026 a store
-    /// pinned at 15 November turned a 64,690 bar into a single stroke down to
-    /// 53,426, a move nobody traded in that minute. When the newest bar has
-    /// closed the price is left to the dashed rule, which is honest about
-    /// being a price and not a bar.
-    pub fn with_live(&self, live: Option<f64>, now: Option<f64>) -> Vec<Candle> {
-        let mut rows = self.rows.clone();
-        let (Some(price), Some(now), Some(newest)) = (live, now, rows.len().checked_sub(1)) else {
-            return rows;
+    /// So that period gets a bar of its own, built from the live price and
+    /// marked `forming`, kept between frames so its high and low are the
+    /// ones this period really traded. **One period only.** A store nobody
+    /// fills does not sprout bars: no live price can say what happened in
+    /// the eighteen days that were never recorded.
+    fn note_live(&mut self, live: Option<f64>, now: Option<f64>) {
+        let (Some(now), Some(width)) = (now, self.width()) else {
+            return;
         };
-        if price.is_finite() && bar_of(&rows, now) == Some(newest) {
-            let last = &mut rows[newest];
-            last.close = price;
-            last.high = last.high.max(price);
-            last.low = last.low.min(price);
-            last.forming = true;
+        let last_open = self
+            .rows
+            .last()
+            .and_then(|row| crate::time::unix_of(&row.at));
+        let (Some(last_open), true) = (last_open, width > 0.0) else {
+            self.forming = None;
+            return;
+        };
+        let open = last_open + width;
+        if now < open || now >= open + width {
+            // Either the newest stored bar is still trading - folding into
+            // it is what that calls for - or the store is more than one bar
+            // behind, which no live price can fill in.
+            self.forming = None;
+            return;
+        }
+        let Some(price) = live.filter(|price| price.is_finite()) else {
+            // The feed went quiet. What was drawn stays drawn; inventing a
+            // price for the rest of the period would be worse.
+            return;
+        };
+        let at = crate::time::clock_iso(open);
+        match &mut self.forming {
+            Some(bar) if bar.at == at => {
+                bar.close = price;
+                bar.high = bar.high.max(price);
+                bar.low = bar.low.min(price);
+            }
+            _ => {
+                self.forming = Some(Candle {
+                    at,
+                    open: price,
+                    high: price,
+                    low: price,
+                    close: price,
+                    forming: true,
+                })
+            }
+        }
+    }
+
+    /// The bars to draw: the store's, plus the one the market is in now.
+    ///
+    /// The live price goes into the newest stored bar while that bar is
+    /// still trading, and into a bar of its own once it has closed - see
+    /// [`History::note_live`].
+    ///
+    /// **Never into a bar that has closed.** That is not a late update, it
+    /// is one candle drawn across everything that happened in between: on
+    /// 3 December 2026 a store pinned at 15 November turned a 64,690 bar
+    /// into a single stroke down to 53,426, a move nobody traded in that
+    /// minute.
+    pub fn with_live(&mut self, live: Option<f64>, now: Option<f64>) -> Vec<Candle> {
+        self.note_live(live, now);
+        let mut rows = self.rows.clone();
+        if let (Some(price), Some(now), Some(newest)) = (live, now, rows.len().checked_sub(1)) {
+            if price.is_finite() && bar_of(&rows, now) == Some(newest) {
+                let last = &mut rows[newest];
+                last.close = price;
+                last.high = last.high.max(price);
+                last.low = last.low.min(price);
+                last.forming = true;
+            }
+        }
+        if let Some(bar) = &self.forming {
+            let newest = rows.last().and_then(|row| crate::time::unix_of(&row.at));
+            // Gone the moment the real bar for that period arrives: two bars
+            // for one period is the same lie from the other end.
+            if newest < crate::time::unix_of(&bar.at) {
+                rows.push(bar.clone());
+            }
         }
         rows
     }
@@ -984,10 +1054,16 @@ mod stale_store_tests {
         assert_eq!(drawn.last().unwrap().close, 64_800.0);
         assert!(drawn.last().unwrap().forming);
 
-        // And the same bar, once its minute is over, does not.
+        // And the same bar, once its minute is over, does not: the price
+        // goes into a bar of its own instead.
         history.rows = drawn;
         let after = history.with_live(Some(70_000.0), Some(at + 61.0));
-        assert_eq!(after.last().unwrap().high, 64_800.0, "the minute is over");
+        assert_eq!(after.len(), 3, "the next minute got its own bar");
+        assert_eq!(
+            after[1].high, 64_800.0,
+            "the minute is over and the bar is finished"
+        );
+        assert_eq!(after[2].close, 70_000.0);
     }
 
     #[test]
@@ -1011,5 +1087,115 @@ mod stale_store_tests {
         assert_eq!(history.behind(Some(at + 60.0)), Some(0.0), "just closed");
         assert_eq!(history.behind(Some(at + 90.0)), Some(30.0));
         assert_eq!(history.behind(None), None);
+    }
+}
+
+#[cfg(test)]
+mod forming_bar_tests {
+    use super::*;
+
+    const OPEN_A: &str = "2026-12-03T10:38:00+00:00";
+    const OPEN_B: &str = "2026-12-03T10:39:00+00:00";
+    /// 10:39:00Z, when the second bar opens.
+    const B: f64 = 1_796_294_340.0;
+
+    fn two_minutes() -> History {
+        let mut history = History::default();
+        history.rows = vec![bar(OPEN_A, 53_400.0), bar(OPEN_B, 53_420.0)];
+        history
+    }
+
+    fn bar(at: &str, close: f64) -> Candle {
+        Candle {
+            at: at.into(),
+            open: close,
+            high: close,
+            low: close,
+            close,
+            forming: false,
+        }
+    }
+
+    #[test]
+    fn once_the_newest_bar_has_closed_the_next_minute_gets_a_bar_of_its_own() {
+        let mut history = two_minutes();
+
+        // 10:40:10 - the 10:39 bar closed ten seconds ago and the store has
+        // not caught up. The chart must not stop at 10:39.
+        let drawn = history.with_live(Some(53_500.0), Some(B + 70.0));
+
+        assert_eq!(drawn.len(), 3, "a bar for the minute being traded");
+        let now = drawn.last().unwrap();
+        assert_eq!(
+            crate::time::unix_of(&now.at),
+            Some(B + 60.0),
+            "it opens at 10:40"
+        );
+        assert_eq!(now.close, 53_500.0);
+        assert!(now.forming, "and it says it is still forming");
+        assert_eq!(drawn[1].close, 53_420.0, "the closed bar is left alone");
+    }
+
+    #[test]
+    fn the_bar_being_traded_keeps_the_high_and_low_of_its_own_minute() {
+        let mut history = two_minutes();
+        history.with_live(Some(53_500.0), Some(B + 70.0));
+        history.with_live(Some(53_300.0), Some(B + 80.0));
+        let drawn = history.with_live(Some(53_450.0), Some(B + 90.0));
+
+        let now = drawn.last().unwrap();
+        assert_eq!(now.high, 53_500.0, "the minute's high, not the last price");
+        assert_eq!(now.low, 53_300.0);
+        assert_eq!(now.close, 53_450.0);
+        assert_eq!(
+            now.open, 53_500.0,
+            "the first price of the minute opened it"
+        );
+    }
+
+    #[test]
+    fn the_invented_bar_disappears_when_the_real_one_arrives() {
+        let mut history = two_minutes();
+        history.with_live(Some(53_500.0), Some(B + 70.0));
+
+        // The feed catches up: 10:40 is a real bar now.
+        history
+            .rows
+            .push(bar("2026-12-03T10:40:00+00:00", 53_480.0));
+        let drawn = history.with_live(Some(53_490.0), Some(B + 90.0));
+
+        assert_eq!(drawn.len(), 3, "one bar for 10:40, not two");
+        assert_eq!(
+            drawn.last().unwrap().close,
+            53_490.0,
+            "and it takes the live price"
+        );
+    }
+
+    #[test]
+    fn a_store_further_behind_than_one_bar_grows_nothing() {
+        let mut history = two_minutes();
+
+        // Half an hour later: thirty minutes nobody recorded. A bar here
+        // would claim the price never moved in between.
+        let drawn = history.with_live(Some(52_000.0), Some(B + 1_800.0));
+
+        assert_eq!(drawn.len(), 2, "the store's own bars and nothing else");
+        assert!(!drawn.last().unwrap().forming);
+    }
+
+    #[test]
+    fn a_quiet_feed_leaves_the_bar_that_was_already_drawn() {
+        let mut history = two_minutes();
+        history.with_live(Some(53_500.0), Some(B + 70.0));
+
+        let drawn = history.with_live(None, Some(B + 80.0));
+
+        assert_eq!(drawn.len(), 3, "it does not blink out when the feed stalls");
+        assert_eq!(
+            drawn.last().unwrap().close,
+            53_500.0,
+            "frozen at the last price seen"
+        );
     }
 }
