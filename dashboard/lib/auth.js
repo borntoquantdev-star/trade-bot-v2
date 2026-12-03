@@ -213,12 +213,17 @@ function createGate({ hash, secret, now = Date.now } = {}) {
 
     /** Secure เฉพาะเมื่อมาทาง https จริง ไม่งั้นเบราว์เซอร์จะไม่ส่งคุกกี้กลับมาเลย
      *  ตอนเปิดในเครื่องผ่าน http และคนใช้จะล็อกอินไม่ได้โดยไม่มีอะไรบอก */
+    /* SameSite=Lax ไม่ใช่ Strict · Strict ห้ามเบราว์เธอร์ส่งคุกกี้
+     * เมื่อคนกดลิงก์มาจากที่อื่น (แชท อีเมล บุ๊กมาร์กบางแบบ)
+     * คนที่ล้อกอินไว้แล้วจึงเจอหน้าใส่รหัสอีกรอบ
+     * โดยไม่มีอะไรอธิบาย · Lax ส่งคุกกี้ตอนเปิดหน้าแบบ GET
+     * แต่ยังกัน POST ข้ามเว็บ หน้าสั่งงานของ board เป็น POST ทุกตัว */
     cookie(token, secure) {
       const bits = [
         `${COOKIE}=${token}`,
         "Path=/",
         "HttpOnly",
-        "SameSite=Strict",
+        "SameSite=Lax",
         `Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`,
       ];
       if (secure) bits.push("Secure");
@@ -226,7 +231,7 @@ function createGate({ hash, secret, now = Date.now } = {}) {
     },
 
     clearCookie() {
-      return `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0`;
+      return `${COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
     },
   };
 }

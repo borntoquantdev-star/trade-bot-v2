@@ -162,7 +162,8 @@ test("คุกกี้ปิด javascript และข้ามเว็บ�
   const onHttp = g.cookie("t", false);
   for (const c of [onHttps, onHttp]) {
     assert.match(c, /HttpOnly/);
-    assert.match(c, /SameSite=Strict/);
+    assert.match(c, /SameSite=Lax/);
+  assert.doesNotMatch(c, /SameSite=Strict/);
     assert.match(c, /Path=\//);
   }
   assert.match(onHttps, /Secure/);
