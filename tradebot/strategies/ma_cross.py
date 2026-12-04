@@ -66,6 +66,17 @@ class MaCrossStrategy(Strategy):
             self.slow + 1,
         )
 
+    def stop_for(self, side: Side, entry_price: Decimal) -> Decimal:
+        """Where the stop sits for a position opened at *entry_price*.
+
+        One method rather than the formula written twice: ``get_exit`` closes
+        on this price and ``chart`` draws it, and a card that drew a stop the
+        bot did not use would teach the wrong rule.
+        """
+        if side is Side.BUY:
+            return entry_price * (ONE - self.stop_fraction)
+        return entry_price * (ONE + self.stop_fraction)
+
     def get_exit(self, market: MarketView) -> str | None:
         """Close the position once the price crosses its stop.
 
@@ -78,10 +89,7 @@ class MaCrossStrategy(Strategy):
         held = market.position
         if held is None:
             return None
-        if held.side is Side.BUY:
-            stop = held.entry_price * (ONE - self.stop_fraction)
-        else:
-            stop = held.entry_price * (ONE + self.stop_fraction)
+        stop = self.stop_for(held.side, held.entry_price)
         if self.stop_hit(market, stop):
             return f"stop hit at {stop:.2f}"
         return None
@@ -128,3 +136,29 @@ class MaCrossStrategy(Strategy):
             created_at=market.now,
             valid_for_seconds=60,
         )
+
+    def chart(self, market: MarketView) -> dict[str, Decimal] | None:
+        """The two averages this strategy compares, and the stop if holding.
+
+        The windows travel with the values, so the board can say "SMA10
+        against SMA30" without knowing this class exists.  Returns ``None``
+        until both averages have enough prices, which is the same moment
+        ``get_signal`` starts having an opinion: a card drawing a line the
+        strategy was not yet using would be a line nobody traded on.
+        """
+        prices = list(market.recent_prices)
+        fast = sma(prices, self.fast)
+        slow = sma(prices, self.slow)
+        if fast is None or slow is None:
+            return None
+        view = {
+            "fast": fast,
+            "slow": slow,
+            "fast_window": D(self.fast),
+            "slow_window": D(self.slow),
+            "stop_pct": self.stop_fraction * 100,
+        }
+        held = market.position
+        if held is not None:
+            view["stop"] = self.stop_for(held.side, held.entry_price)
+        return view

@@ -1711,6 +1711,8 @@ impl Board {
         let halted = if replay { None } else { self.shape_stopped() };
         let ticks = shape::ticks(rows, shape::SHOWN, since);
         let banded = shape::has_band(&ticks);
+        let crossed = shape::has_cross(&ticks);
+        let drawn = banded || crossed;
         let settings = shape::settings(rows);
         // A replayed tick is marked on the picture, so stepping the
         // pipeline shows where on the chart that decision was made.
@@ -1727,7 +1729,7 @@ impl Board {
             (theme::State::Idle, format!("เล่นซ้ำ tick {clock}"))
         } else if halted.is_some() {
             (theme::State::Idle, "หยุดแล้ว · ภาพรอบล่าสุด".to_string())
-        } else if banded {
+        } else if drawn {
             (
                 theme::State::Ok,
                 if name.is_empty() {
@@ -1792,11 +1794,43 @@ impl Board {
                         shape::legend(ui, theme::OK, true, "ซื้อ");
                         shape::legend(ui, theme::BAD, true, "ขาย/ปิด");
                     });
+                } else if crossed {
+                    // Same job as the band sentence above: the rule in the
+                    // words a person would use, carrying the strategy's own
+                    // windows so the card never has to name a class.
+                    let fast = settings
+                        .fast_window
+                        .map(|w| format!("SMA{w:.0}"))
+                        .unwrap_or_else(|| "เส้นเร็ว".to_string());
+                    let slow = settings
+                        .slow_window
+                        .map(|w| format!("SMA{w:.0}"))
+                        .unwrap_or_else(|| "เส้นช้า".to_string());
+                    let stop = settings
+                        .stop_pct
+                        .map(|s| format!("{s}% จากราคาที่เข้า"))
+                        .unwrap_or_else(|| "ระยะคงที่".to_string());
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{fast} ตัดขึ้นเหนือ {slow} = ซื้อ · ตัดลงใต้ = ขาย \
+                             · ปิดทางเดียวคือโดน stop ({stop}) · ไม่มีเป้ากำไร"
+                        ))
+                        .size(11.0)
+                        .color(theme::TEXT),
+                    );
+                    ui.horizontal(|ui| {
+                        shape::legend(ui, theme::TEXT, false, "ราคา");
+                        shape::legend(ui, theme::WARN, false, &fast);
+                        shape::legend(ui, theme::INFO, false, &slow);
+                        shape::legend(ui, theme::BAD, false, "stop");
+                        shape::legend(ui, theme::OK, true, "ซื้อ");
+                        shape::legend(ui, theme::BAD, true, "ขาย/ปิด");
+                    });
                 } else {
                     ui.label(
                         egui::RichText::new(
                             "กลยุทธ์ที่รันอยู่ไม่ได้บอกว่ามันดูเส้นไหน (ต้องมี chart() ในคลาส) \
-                             · เห็นแค่ราคากับจุดที่มันซื้อขาย · ping_pong บอกได้",
+                             · เห็นแค่ราคากับจุดที่มันซื้อขาย · ping_pong กับ ma_cross บอกได้",
                         )
                         .size(11.0)
                         .color(theme::MUTED),

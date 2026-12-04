@@ -123,6 +123,44 @@ def test_the_stop_is_always_on_the_losing_side_of_entry():
     assert short_signal.stop_price > short_signal.ref_price
 
 
+# --- what the board draws ----------------------------------------------------
+# The card may only draw lines the strategy itself reported, so these pin the
+# values to the ones get_signal and get_exit actually compare.
+
+
+def test_the_lines_it_draws_are_the_two_averages_it_compares():
+    strategy = MaCrossStrategy(fast=2, slow=4)
+    prices = [100, 101, 102, 103, 130]
+    drawn = strategy.chart(view(130, prices=prices))
+    assert drawn is not None
+    assert drawn["fast"] == sma([D(p) for p in prices], 2)
+    assert drawn["slow"] == sma([D(p) for p in prices], 4)
+    assert drawn["fast_window"] == D(2)
+    assert drawn["slow_window"] == D(4)
+
+
+def test_it_draws_no_line_before_it_has_an_opinion():
+    strategy = MaCrossStrategy(fast=2, slow=4)
+    assert strategy.chart(view(100, prices=[100, 101])) is None
+
+
+def test_no_stop_is_drawn_while_it_holds_nothing():
+    strategy = MaCrossStrategy(fast=2, slow=4)
+    drawn = strategy.chart(view(130, prices=[100, 101, 102, 103, 130]))
+    assert "stop" not in drawn
+
+
+def test_the_stop_it_draws_is_the_stop_it_closes_on():
+    strategy = MaCrossStrategy(fast=2, slow=4, stop_pct="1")
+    held = Position(SYMBOL, Side.BUY, D("0.01"), D(100))
+    prices = [100, 100, 100, 100]
+    drawn = strategy.chart(view(100, prices=prices, position=held))
+    stop = drawn["stop"]
+    assert stop == D(100) * D("0.99")
+    # A card drawing a line the bot would not act on teaches the wrong rule.
+    assert strategy.get_exit(view(stop, prices=prices, position=held)) is not None
+
+
 # --- random ------------------------------------------------------------------
 
 

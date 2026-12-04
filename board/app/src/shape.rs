@@ -31,9 +31,14 @@ pub enum Act {
 pub struct Tick {
     pub at: String,
     pub price: f64,
+    /// The band shape: a middle and an edge either side of it (ping_pong).
     pub average: Option<f64>,
     pub low: Option<f64>,
     pub high: Option<f64>,
+    /// The cross shape: two averages, and the side they are on is the rule
+    /// (ma_cross). A strategy reports one shape or the other, never both.
+    pub fast: Option<f64>,
+    pub slow: Option<f64>,
     pub stop: Option<f64>,
     pub act: Option<Act>,
 }
@@ -77,6 +82,8 @@ pub fn ticks(rows: &[Row], last: usize, since: Option<f64>) -> Vec<Tick> {
                 average: row.level("average"),
                 low: row.level("buy_below"),
                 high: row.level("sell_above"),
+                fast: row.level("fast"),
+                slow: row.level("slow"),
                 stop: row.level("stop"),
                 act: act_of(row),
             })
@@ -112,6 +119,8 @@ pub struct Settings {
     pub edge_pct: Option<f64>,
     pub stop_pct: Option<f64>,
     pub max_hold_s: Option<f64>,
+    pub fast_window: Option<f64>,
+    pub slow_window: Option<f64>,
 }
 
 pub fn settings(rows: &[Row]) -> Settings {
@@ -123,6 +132,8 @@ pub fn settings(rows: &[Row]) -> Settings {
         edge_pct: row.level("edge_pct"),
         stop_pct: row.level("stop_pct"),
         max_hold_s: row.level("max_hold_s"),
+        fast_window: row.level("fast_window"),
+        slow_window: row.level("slow_window"),
     }
 }
 
@@ -134,11 +145,26 @@ pub fn has_band(ticks: &[Tick]) -> bool {
         .any(|t| t.average.is_some() && t.low.is_some() && t.high.is_some())
 }
 
+/// Did this strategy draw two averages crossing - the other picture this
+/// card knows?
+///
+/// A band and a cross are different rules and get different words, so they
+/// are asked about separately rather than through one "has it any lines".
+pub fn has_cross(ticks: &[Tick]) -> bool {
+    ticks.iter().any(|t| t.fast.is_some() && t.slow.is_some())
+}
+
 /// What the strategy is waiting for right now, in one sentence.
 ///
 /// The question a student actually has while watching: "why has it not
 /// bought yet?" The answer is a distance, so the sentence is one.
 pub fn waiting_for(row: &Row) -> Option<String> {
+    waiting_band(row).or_else(|| waiting_cross(row))
+}
+
+/// The band rule in a sentence: a middle, an edge either side, come back to
+/// the middle to close.
+fn waiting_band(row: &Row) -> Option<String> {
     let price = row.price_value()?;
     let average = row.level("average")?;
     let low = row.level("buy_below")?;
@@ -170,6 +196,48 @@ pub fn waiting_for(row: &Row) -> Option<String> {
             }
             if let (Some(held_s), Some(max)) = (row.level("held_s"), row.level("max_hold_s")) {
                 text.push_str(&format!(" · หรือถือครบ {max:.0} วิ (ผ่านไป {held_s:.0})"));
+            }
+            Some(text)
+        }
+    }
+}
+
+/// The cross rule in a sentence: which side the fast average is on, and how
+/// far it has to travel to change sides.
+///
+/// A cross is an event, not a level, so there is no "buy at" price to name:
+/// the honest number is the gap between the two lines, because that is the
+/// distance that has to close before anything happens at all.
+fn waiting_cross(row: &Row) -> Option<String> {
+    let fast = row.level("fast")?;
+    let slow = row.level("slow")?;
+    let gap = (fast - slow) / slow * 100.0;
+    let names = match (row.level("fast_window"), row.level("slow_window")) {
+        (Some(f), Some(s)) => (format!("SMA{f:.0}"), format!("SMA{s:.0}")),
+        _ => ("เส้นเร็ว".to_string(), "เส้นช้า".to_string()),
+    };
+    match &row.position {
+        None => Some(format!(
+            "{} {} อยู่{}{} {} · ห่างกัน {:+.3}% · เข้าตอนสองเส้นตัดกัน (ตัดขึ้น = ซื้อ · ตัดลง = ขาย)",
+            names.0,
+            fmt(fast),
+            if gap >= 0.0 { "เหนือ" } else { "ใต้" },
+            names.1,
+            fmt(slow),
+            gap,
+        )),
+        Some(held) => {
+            let price = row.price_value()?;
+            let mut text = format!(
+                "ถือ{}อยู่ · กลยุทธ์นี้ไม่มีเป้ากำไร ปิดทางเดียวคือโดน stop",
+                if held.side == "buy" { "ซื้อ" } else { "ขาย" },
+            );
+            if let Some(stop) = row.level("stop") {
+                text.push_str(&format!(
+                    " {} (อีก {:+.3}%)",
+                    fmt(stop),
+                    (stop - price) / price * 100.0
+                ));
             }
             Some(text)
         }
@@ -231,7 +299,7 @@ pub fn draw(ui: &Ui, area: Rect, ticks: &[Tick], focus: Option<&str>) -> bool {
         // further away than the band, and a frame that reached it squashed
         // the band - the thing this card exists to show - flat. A stop off
         // the frame gets a tag on the edge instead (see below).
-        for value in [Some(t.price), t.average, t.low, t.high]
+        for value in [Some(t.price), t.average, t.low, t.high, t.fast, t.slow]
             .into_iter()
             .flatten()
         {
@@ -296,6 +364,24 @@ pub fn draw(ui: &Ui, area: Rect, ticks: &[Tick], focus: Option<&str>) -> bool {
         &x_of,
         &y_of,
         Stroke::new(1.5, theme::INFO),
+    );
+    // The cross: two averages, and which is on top is the whole rule. The
+    // slow one is drawn first so the fast one reads as the one that moves.
+    line(
+        painter,
+        ticks,
+        |t| t.slow,
+        &x_of,
+        &y_of,
+        Stroke::new(1.5, theme::INFO),
+    );
+    line(
+        painter,
+        ticks,
+        |t| t.fast,
+        &x_of,
+        &y_of,
+        Stroke::new(1.5, theme::WARN),
     );
     let inside = |price: f64| (lo..=hi).contains(&price);
     line(
@@ -475,6 +561,50 @@ mod tests {
         assert_eq!(ticks[1].low, Some(99.97));
         assert_eq!(ticks[1].act, Some(Act::Open { buy: true }));
         assert!(has_band(&ticks));
+        assert!(!has_cross(&ticks), "แถบไม่ใช่การตัดกัน");
+    }
+
+    #[test]
+    fn a_strategy_that_watches_two_averages_gets_the_other_picture() {
+        let rows = vec![
+            row(r#"{"at":"a","symbol":"BTC","price":"100"}"#),
+            row(r#"{"at":"b","symbol":"BTC","price":"101",
+                "view":{"fast":"100.5","slow":"100","fast_window":"10","slow_window":"30",
+                        "stop_pct":"1.5"}}"#),
+        ];
+        let ticks = ticks(&rows, 10, None);
+        assert_eq!(ticks[1].fast, Some(100.5));
+        assert_eq!(ticks[1].slow, Some(100.0));
+        assert!(has_cross(&ticks));
+        assert!(!has_band(&ticks), "การตัดกันไม่ใช่แถบ");
+        let s = settings(&rows);
+        assert_eq!(s.fast_window, Some(10.0));
+        assert_eq!(s.slow_window, Some(30.0));
+    }
+
+    #[test]
+    fn the_cross_sentence_says_which_side_the_fast_line_is_on_and_by_how_far() {
+        let r = row(r#"{"at":"a","symbol":"BTC","price":"101",
+            "view":{"fast":"100.5","slow":"100","fast_window":"10","slow_window":"30"}}"#);
+        let text = waiting_for(&r).unwrap();
+        assert!(text.contains("SMA10"), "{text}");
+        assert!(text.contains("SMA30"), "{text}");
+        assert!(text.contains("เหนือ"), "{text}");
+        assert!(text.contains("+0.500%"), "ต้องบอกระยะห่างจริง: {text}");
+    }
+
+    #[test]
+    fn a_cross_that_holds_says_the_stop_is_the_only_way_out() {
+        let r = row(r#"{"at":"a","symbol":"BTC","price":"100",
+            "position":{"side":"buy","qty":"1","entry_price":"100"},
+            "view":{"fast":"100.5","slow":"100","stop":"98.5"}}"#);
+        let text = waiting_for(&r).unwrap();
+        assert!(text.contains("stop"), "{text}");
+        assert!(text.contains("98.5"), "{text}");
+        assert!(
+            text.contains("ไม่มีเป้ากำไร"),
+            "ma_cross ปิดด้วย stop อย่างเดียว การ์ดต้องไม่ทำให้คิดว่ามีเป้า: {text}"
+        );
     }
 
     #[test]
