@@ -180,15 +180,57 @@ class ExampleStrategy(Strategy):
             valid_for_seconds=60,
         )
 
+    def stop_for(self, entry_price: Decimal) -> Decimal:
+        # One method, not the formula twice: get_exit closes on this price
+        # and chart draws it. A card drawing a stop the bot does not use
+        # teaches the wrong rule.
+        return entry_price * (ONE - self.stop_fraction)
+
     def get_exit(self, market: MarketView) -> Optional[str]:
         # The live loop does not stop a position out by itself. Without
         # this, a position rides past its stop for as long as the bot runs.
         held = market.position
         if held is None:
             return None
-        stop = held.entry_price * (ONE - self.stop_fraction)
+        stop = self.stop_for(held.entry_price)
         return "stop hit" if self.stop_hit(market, stop) else None
+
+    def chart(self, market: MarketView) -> Optional[dict[str, Decimal]]:
+        # The levels this strategy is comparing the price with, for the
+        # board's strategy card. Optional, and the bot runs without it -
+        # but then the card can only draw price and trade marks, and says
+        # so: "the strategy did not say which lines it watches".
+        #
+        # Pure and cheap: it is asked after the tick was decided, and
+        # anything it raises is swallowed. Never touch strategy state.
+        prices = list(market.recent_prices)
+        if len(prices) < self.lookback:
+            return None
+        view = {
+            "level": self._level(prices),   # whatever the rule compares
+            "lookback": D(self.lookback),   # settings travel too
+            "stop_pct": self.stop_fraction * 100,
+        }
+        held = market.position
+        if held is not None:
+            view["stop"] = self.stop_for(held.entry_price)
+        return view
 ```
+
+**Which key names to use in `chart()`.** The board draws a shape it
+recognises, so the names are the contract - not decoration:
+
+| the rule | keys to report | what the card draws |
+|---|---|---|
+| a middle with a band either side | `average`, `buy_below`, `sell_above` | the band, filled |
+| two averages crossing | `fast`, `slow` | the two lines |
+| anything, while holding | `stop` | the stop line |
+
+Settings ride along in the same dict (`window`, `edge_pct`, `stop_pct`,
+`fast_window`, `slow_window`) so the card can say "SMA10 against SMA30"
+without knowing the class exists. A shape the board has not learned yet
+draws nothing, which is honest - better than borrowing another rule's
+words and describing behaviour the strategy does not have.
 
 Register it:
 
@@ -211,6 +253,11 @@ Rules for this phase:
 - `get_exit()` must close the position once its stop is crossed, worked out
   from `market.position.entry_price`. `tradebot --check` fails a strategy
   without it, because live, nothing else will.
+- `chart()` is optional and the bot trades fine without one - but a student
+  watching the board sees only price and trade marks, with no way to tell
+  what the rule was looking at. Write it unless the rule genuinely has no
+  level to show (a random strategy has none). `--check` does not require it;
+  it only proves the one written cannot change what the bot does.
 
 ---
 
@@ -225,7 +272,11 @@ Cover at least:
 2. fires on the exact condition described in Phase 2,
 3. does **not** fire just before that condition,
 4. the stop is on the losing side of entry, for both directions,
-5. returns `None` while a position is open.
+5. returns `None` while a position is open,
+6. if it has a `chart()`: the stop it draws is the stop `get_exit` closes
+   on - assert the drawn price, then feed that price back to `get_exit` and
+   check it asks to close. The two are written apart and drift apart; this
+   is the test that catches it.
 
 ```bash
 pytest tests/test_<name>_strategy.py -v
