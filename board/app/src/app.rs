@@ -5914,6 +5914,62 @@ mod tests {
         rows
     }
 
+    /// Ticks from an ma_cross run: the fast average above the slow one,
+    /// then holding a position it can only leave through the stop.
+    fn ma_cross_rows(ago: f64) -> Vec<bot::Row> {
+        let base = crate::time::now_unix().unwrap() - ago - 25.0;
+        let at = |offset: f64| crate::time::clock_iso(base + offset);
+        let view = |fast: f64, slow: f64, tail: &str| {
+            format!(
+                r#""view":{{"fast":"{fast}","slow":"{slow}","fast_window":"10","slow_window":"30","stop_pct":"1.500"{tail}}}"#
+            )
+        };
+        let mut rows: Vec<bot::Row> = (0..20)
+            .map(|i| {
+                let price = 52000.0 + i as f64;
+                serde_json::from_str(&format!(
+                    r#"{{"at":"{}","symbol":"BTC_USDT_Perp","price":"{price}",{}}}"#,
+                    at(i as f64),
+                    view(price + 10.0, price - 20.0, "")
+                ))
+                .unwrap()
+            })
+            .collect();
+        rows.push(
+            serde_json::from_str(&format!(
+                r#"{{"at":"{}","symbol":"BTC_USDT_Perp","price":"52100",
+                    "position":{{"side":"buy","qty":"0.058","entry_price":"52157"}},{}}}"#,
+                at(25.0),
+                view(52141.9, 51988.0, r#","stop":"51374.6""#)
+            ))
+            .unwrap(),
+        );
+        rows
+    }
+
+    /// A crossover gets its own words, not the band's: no "buy below the
+    /// band" about a rule that enters on a cross, and no take-profit
+    /// promised about a strategy that only ever leaves through its stop.
+    #[test]
+    fn the_strategy_picture_explains_a_crossover_in_its_own_words() {
+        let mut board = Board::default();
+        board.bot.rows = ma_cross_rows(2.0);
+        let painted = painted_text(&mut board).join(" | ");
+        assert!(painted.contains("หน้าตากลยุทธ์"), "{painted}");
+        assert!(
+            !painted.contains("ไม่ได้บอกว่ามันดูเส้นไหน"),
+            "ma_cross บอกเส้นแล้ว การ์ดต้องไม่ขึ้นข้อความนี้: {painted}"
+        );
+        assert!(painted.contains("SMA10"), "{painted}");
+        assert!(painted.contains("SMA30"), "{painted}");
+        assert!(
+            !painted.contains("แถบ"),
+            "การตัดกันไม่ใช่แถบ อย่ายืมคำของ ping_pong: {painted}"
+        );
+        assert!(painted.contains("ไม่มีเป้ากำไร"), "{painted}");
+        assert!(painted.contains("51374.6"), "stop ต้องอยู่ในประโยค: {painted}");
+    }
+
     /// The strategy picture explains the rule with the strategy's own
     /// numbers, and says what it is waiting for right now.
     #[test]
