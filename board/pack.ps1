@@ -81,8 +81,12 @@ if (-not (Test-Path (Join-Path $uvDir "uv.exe"))) { throw "ใน zip ของ 
 Write-Host "4/4 รวมเป็นชุด..." -ForegroundColor Cyan
 if (Test-Path $out) { Remove-Item -Recurse -Force $out -ErrorAction Stop }
 New-Item -ItemType Directory -Force $out -ErrorAction Stop | Out-Null
-Copy-Item (Join-Path $PSScriptRoot "target\release\board-server.exe") $out -ErrorAction Stop
-Copy-Item (Join-Path $PSScriptRoot "target\release\TradeBot.exe") $out -ErrorAction Stop
+# cargo obeys CARGO_TARGET_DIR when it is set, so this must too: a build that
+# lands on C: and a copy that looks on U: fails here, long after the build.
+$targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $PSScriptRoot "target" }
+$relDir = Join-Path $targetRoot "release"
+Copy-Item (Join-Path $relDir "board-server.exe") $out -ErrorAction Stop
+Copy-Item (Join-Path $relDir "TradeBot.exe") $out -ErrorAction Stop
 Copy-Item (Join-Path $uvDir "uv.exe") $out -ErrorAction Stop
 Copy-Item -Recurse (Join-Path $PSScriptRoot "app\dist") (Join-Path $out "dist") -ErrorAction Stop
 
