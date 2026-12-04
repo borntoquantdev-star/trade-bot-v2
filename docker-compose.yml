@@ -101,6 +101,50 @@ services:
     # healthcheck that restarts a halted bot is the restart policy argument
     # again, wearing a different hat.
 
+  # ขั้นทดลองก่อนมีกุญแจ — ราคา BTC จริง เงินปลอม ไม่ต้องมี config/.env เลย
+  #
+  #   docker compose --profile demo up -d demo
+  #   docker compose logs -f demo
+  #
+  # ทำไมต้องเป็นบริการแยก และทำไมห้ามบอกใครว่า `up -d bot` ให้โหมดนี้:
+  # อิมเมจมี CMD เป็น `tradebot --dry-run --paper-live --config config/demo.yaml`
+  # อยู่จริง และไม่มี ENTRYPOINT — แต่บริการ bot ข้างบนมี `command:` ของตัวเอง
+  # ซึ่ง override CMD ทั้งก้อน ฉะนั้น `up -d bot` บน clone สดได้ `--live` บน
+  # config/testnet.yaml ที่ต้องมีกุญแจ ไม่ใช่โหมดเงินปลอม ความต่างนี้มองไม่เห็น
+  # จากไฟล์ใดไฟล์เดียว ต้องอ่าน Dockerfile กับไฟล์นี้คู่กัน จึงมีบริการนี้ไว้ให้
+  # คำสั่งเดียวได้โหมดที่พูดถึงจริง ๆ
+  #
+  # argv เขียนไว้ตรง ๆ ทั้งที่ซ้ำกับ CMD ของอิมเมจ เพราะการพึ่ง CMD คือสิ่งที่
+  # หลอกคนมาแล้วหนึ่งรอบ อ่านไฟล์นี้บรรทัดเดียวต้องรู้ว่ามันรันอะไร
+  #
+  # ไม่มี env_file โดยเจตนา เครื่องที่ใส่กุญแจไปแล้วต้องไม่ทำให้ตัวทดลองนี้
+  # กลายเป็นตัวที่มีกุญแจ · ไม่มี volume เพราะเป็นของทิ้ง ไม่มีสถานะให้จำ
+  #
+  # profile: `up -d` เปล่า ๆ จะได้บอทตัวเดียวเหมือนเดิม ไม่ใช่สองตัวเทรดพร้อมกัน
+  demo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    # เหมือน bot: halt แล้วต้องให้คนมาดู ไม่ใช่ให้ host ปลุก
+    restart: "no"
+
+    profiles:
+      - demo
+
+    environment:
+      # ให้เวลาในล็อกของตัวทดลองเทียบกับของ bot ได้ตรง ๆ (bot ต้องใช้ UTC
+      # เพราะเรื่อง cookie expiry ซึ่งตัวนี้ไม่มี แต่เวลาที่อ่านคนละฐานกัน
+      # ทำให้เทียบล็อกสองตัวยากเปล่า ๆ)
+      TZ: UTC
+
+    command:
+      - tradebot
+      - --dry-run
+      - --paper-live
+      - --config
+      - config/demo.yaml
+
   # แดชบอร์ดให้คนอื่นดู — ไม่บังคับ และไม่ขึ้นมาเองถ้าไม่เรียก profile
   #
   #   docker compose --profile dash up -d
