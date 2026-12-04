@@ -191,6 +191,28 @@ impl Halted {
     }
 }
 
+/// Why the bot locked itself out, in the words it wrote itself.
+///
+/// Empty against a server that does not send it yet, and empty for a halt
+/// with nothing recorded. Both mean the same thing here - we do not know -
+/// and the card says so instead of guessing.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct HaltReason {
+    #[serde(default)]
+    pub paper: String,
+    #[serde(default)]
+    pub testnet: String,
+}
+
+impl HaltReason {
+    pub fn of(&self, mode: Mode) -> &str {
+        match mode {
+            Mode::Paper => &self.paper,
+            Mode::Testnet => &self.testnet,
+        }
+    }
+}
+
 /// What `tradebot --check` last said about a strategy, for testnet.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct StrategyCheck {
@@ -380,6 +402,8 @@ pub struct Snapshot {
     pub keys: KeysSet,
     #[serde(default)]
     pub halted: Halted,
+    #[serde(default)]
+    pub halt_reason: HaltReason,
     /// `None` until the server has listed the strategies once.
     #[serde(default)]
     pub strategies: Option<Strategies>,
@@ -563,6 +587,21 @@ fn guide_job(now: Step) -> LayoutJob {
         }
     }
     job
+}
+
+/// The first `most` characters of `text`, marked when there was more.
+///
+/// The reason a bot writes can run past 200 characters - the one measured on
+/// 4 Dec 2026 was 250 - and this card is narrow. Every reason the engine
+/// produces puts the operative words at the front: a reject code, the count
+/// of consecutive failures, or the refusal itself. So the front is what
+/// survives, and the card names the file that holds all of it.
+fn clipped(text: &str, most: usize) -> String {
+    if text.chars().count() <= most {
+        return text.to_owned();
+    }
+    let kept: String = text.chars().take(most).collect();
+    format!("{kept}… (เต็ม ๆ อยู่ใน logs/state.json)")
 }
 
 /// What the bot printed when it refused to trade for want of a passed
@@ -1375,15 +1414,22 @@ impl Control {
         }
 
         if halted && job.is_none_or(|job| !job.running) {
-            ui.label(
-                RichText::new(format!(
-                    "บอทล็อกตัวเองไว้ในโหมด{} เพราะชนเพดานความเสี่ยงรอบก่อน \
-                     · อ่านสาเหตุแล้วค่อยกด ปลดล็อก",
+            let why = self.snapshot.halt_reason.of(mode);
+            let text = if why.is_empty() {
+                format!(
+                    "บอทล็อกตัวเองไว้ในโหมด{} · ไฟล์สถานะไม่ได้เขียนสาเหตุไว้ \
+                     · เปิด logs/state.json ช่อง halt_reason ก่อนกด ปลดล็อก",
                     mode_label(mode.wire())
-                ))
-                .size(11.0)
-                .color(theme::WARN),
-            );
+                )
+            } else {
+                format!(
+                    "บอทล็อกตัวเองไว้ในโหมด{} · เหตุผลที่บอทบันทึกไว้เอง: {} \
+                     · แก้ต้นเหตุก่อน แล้วค่อยกด ปลดล็อก",
+                    mode_label(mode.wire()),
+                    clipped(why, 200)
+                )
+            };
+            ui.label(RichText::new(text).size(11.0).color(theme::WARN));
         }
         let refused = job.is_some_and(|job| job.action == "run" && !job.running)
             && refused_for_check(&self.snapshot.output);
@@ -2320,7 +2366,8 @@ mod tests {
     #[test]
     fn unlock_appears_only_for_a_halted_mode_and_explains_the_halt() {
         let halted = r#"{"setup":{"state":"ready","detail":""},"job":null,"output":[],
-            "keys":{},"halted":{"paper":false,"testnet":true}}"#;
+            "keys":{},"halted":{"paper":false,"testnet":true},
+            "halt_reason":{"paper":"","testnet":"DAILY_LOSS_LIMIT: spent 3.2% of 3.0%"}}"#;
         let mut control = available(halted);
         // Paper is picked: nothing is halted there.
         assert!(!control.gates(1.0).resume);
@@ -2334,8 +2381,70 @@ mod tests {
         assert!(!gates.start, "บอทที่ล็อกอยู่เริ่มไปก็ไม่ทำอะไร: ปลดล็อกก่อน");
         let text = screen(&mut control);
         assert!(text.contains("ปลดล็อก"), "{text}");
-        assert!(text.contains("ชนเพดานความเสี่ยง"), "{text}");
+        assert!(
+            text.contains("DAILY_LOSS_LIMIT"),
+            "การ์ดต้องแสดงเหตุผลที่บอทเขียนไว้เอง ไม่ใช่เหตุผลที่การ์ดเดาขึ้นมา: {text}"
+        );
         assert_eq!(control.state(), (theme::State::Bad, "ล็อกอยู่".to_owned()));
+    }
+
+    #[test]
+    fn a_halt_card_never_blames_the_risk_ceiling_for_a_halt_it_did_not_cause() {
+        // Measured 4 Dec 2026. GRVT_TRADING_ACCOUNT_ID held one digit where
+        // it needed fifteen, so every authenticated call came back 403 and
+        // the bot halted itself on the fifth refusal - correctly. The card
+        // then announced it had hit its risk ceiling "last round". It had
+        // not: peak_equity was 0, because it never read the account once in
+        // a 22-second run. The sentence was invented from a bare boolean,
+        // and it sent a competent person to inspect API keys for an hour
+        // while the real fault sat in an account number.
+        let why = "5 consecutive failures; last was broker read failed: the balance \
+                   call came back as an empty ccxt envelope: the authenticated \
+                   request was refused, so there is nothing to read.";
+        let body = format!(
+            r#"{{"setup":{{"state":"ready","detail":""}},"job":null,"output":[],
+            "keys":{{}},"halted":{{"paper":false,"testnet":true}},
+            "halt_reason":{{"paper":"","testnet":"{why}"}}}}"#
+        );
+        let mut control = available(&body);
+        control.mode = Mode::Testnet;
+        let text = screen(&mut control);
+        assert!(
+            !text.contains("เพดานความเสี่ยง"),
+            "ไม่เคยอ่านยอดเงินได้เลย จะชนเพดานไม่ได้: {text}"
+        );
+        assert!(
+            text.contains("consecutive"),
+            "ต้องแสดงเหตุผลจริงที่อยู่ใน state.json: {text}"
+        );
+    }
+
+    #[test]
+    fn a_halt_with_no_recorded_reason_admits_it_instead_of_naming_one() {
+        // What an older server sends, and what a state file written before
+        // halt_reason existed holds. Saying nothing about the cause is the
+        // correct answer; naming one would be the bug this pair of tests
+        // exists to keep out.
+        let mut control = available(
+            r#"{"setup":{"state":"ready","detail":""},"job":null,"output":[],
+                "keys":{},"halted":{"paper":false,"testnet":true}}"#,
+        );
+        control.mode = Mode::Testnet;
+        let text = screen(&mut control);
+        assert!(!text.contains("เพดานความเสี่ยง"), "{text}");
+        assert!(
+            text.contains("halt_reason"),
+            "ไม่รู้สาเหตุก็ต้องบอกว่าไปอ่านเองได้ที่ไหน: {text}"
+        );
+    }
+
+    #[test]
+    fn a_long_reason_keeps_its_front_and_points_at_the_whole_thing() {
+        let long = "A".repeat(260);
+        let out = clipped(&long, 200);
+        assert!(out.starts_with(&"A".repeat(200)), "{out}");
+        assert!(out.contains("state.json"), "ต้องบอกว่าของเต็มอยู่ไหน: {out}");
+        assert_eq!(clipped("short", 200), "short", "สั้นอยู่แล้วห้ามแตะ");
     }
 
     #[test]

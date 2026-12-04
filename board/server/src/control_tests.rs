@@ -211,6 +211,19 @@ fn halted_is_read_from_the_state_file_and_a_missing_file_is_not_halted() {
     );
     assert!(!halted_in("not json at all"));
     assert!(!halted_in(""));
+
+    // The reason travels with the flag, because the flag alone is what the
+    // page used to guess from. Real text, from the 4 Dec 2026 state file.
+    assert_eq!(
+        halt_reason_in(r#"{"halted": true, "halt_reason": "5 consecutive failures"}"#),
+        "5 consecutive failures"
+    );
+    // No reason recorded, or a server that cannot read one, must come back
+    // empty rather than something a card could print as a cause.
+    assert_eq!(halt_reason_in(r#"{"halted": true}"#), "");
+    assert_eq!(halt_reason_in(r#"{"halt_reason": 7}"#), "");
+    assert_eq!(halt_reason_in("not json at all"), "");
+    assert_eq!(halt_reason_in(""), "");
 }
 
 #[tokio::test]

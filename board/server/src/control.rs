@@ -900,8 +900,8 @@ impl Control {
         let env_text = tokio::fs::read_to_string(self.env_path())
             .await
             .unwrap_or_default();
-        let paper = read_halted(self.logs().join("state.paper.json")).await;
-        let testnet = read_halted(self.logs().join("state.json")).await;
+        let (paper, paper_why) = read_halt(self.logs().join("state.paper.json")).await;
+        let (testnet, testnet_why) = read_halt(self.logs().join("state.json")).await;
         let student = student::read(self.root()).await;
 
         let state = self.lock();
@@ -919,6 +919,12 @@ impl Control {
             "output": state.output.to_vec(),
             "keys": key_flags(&env_text),
             "halted": { "paper": paper, "testnet": testnet },
+            // Sent beside `halted` rather than folded into it, so that a page
+            // still running the older build keeps working through a deploy
+            // where the two halves go up one at a time: it ignores this key,
+            // and a newer page against an older server reads empty and says
+            // it does not know.
+            "halt_reason": { "paper": paper_why, "testnet": testnet_why },
             // Not a secret, unlike everything else the board keeps on disk:
             // the name goes back to the page so the field can be filled in.
             "student": { "name": student },
@@ -1252,11 +1258,32 @@ pub fn halted_in(text: &str) -> bool {
         .unwrap_or(false)
 }
 
-async fn read_halted(path: PathBuf) -> bool {
-    tokio::fs::read_to_string(path)
-        .await
-        .map(|text| halted_in(&text))
-        .unwrap_or(false)
+/// Why the bot halted, in the words it wrote itself.
+///
+/// Empty when the file has no `halt_reason`, which is not the same as "no
+/// reason": a state file written before that field existed, or one from a
+/// halt the bot took without recording why, both read as empty. The caller
+/// must say it does not know rather than fill the gap, which is the whole
+/// point of this function existing. Measured 4 Dec 2026: a bot halted on 5
+/// refused balance calls, and the page announced it had hit its risk
+/// ceiling, because the only thing anybody read was the boolean.
+pub fn halt_reason_in(text: &str) -> String {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("halt_reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default()
+}
+
+async fn read_halt(path: PathBuf) -> (bool, String) {
+    match tokio::fs::read_to_string(path).await {
+        Ok(text) => (halted_in(&text), halt_reason_in(&text)),
+        Err(_) => (false, String::new()),
+    }
 }
 
 /// Which keys are filled in - booleans, never values.
