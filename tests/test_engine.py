@@ -631,6 +631,25 @@ def test_a_halt_that_cannot_flatten_says_so_and_does_not_trap_the_position(tmp_p
     assert broker.fetch_positions() == {}
 
 
+def test_a_run_ending_on_an_unreadable_account_still_asks_for_the_close(tmp_path, caplog):
+    # Measured on 4 December 2026: the positions call came back 401, the
+    # reader called that a flat account, and the run logged "nothing open"
+    # and exited holding 0.058 BTC. A read it cannot trust is not permission
+    # to walk away - it asks for the close and lets the exchange answer.
+    engine, broker, _ = make_engine(tmp_path, strategy=Exiter(reason=None))
+    engine.tick()
+    assert broker.fetch_positions() != {}
+
+    def refuse(symbol=None):
+        raise BrokerError("401: you need to authenticate prior to using this")
+
+    broker.fetch_positions = refuse
+    with caplog.at_level(logging.ERROR, logger="tradebot.engine"):
+        assert engine.flatten("run ended") is None
+    assert "asking for the close anyway" in caplog.text
+    assert broker._positions == {}, "the close was sent even though the read failed"
+
+
 def test_the_exit_is_written_down_with_its_reason(tmp_path):
     engine, _, _ = make_engine(tmp_path, strategy=Exiter(reason=None))
     engine.tick()

@@ -617,7 +617,18 @@ class Engine:
                 equity = self.broker.fetch_equity()
             except BrokerError as exc:
                 self._trace.stop()
-                self.log.error("could not read the account to close at the end: %s", exc)
+                # Giving up here is how 0.058 BTC was left open on 4 December
+                # 2026: the positions call came back 401, the old reader called
+                # that a flat account, and the run wrote "nothing open" and
+                # exited. Even with the reader fixed, a read we cannot trust is
+                # not permission to walk away - so ask for the close anyway and
+                # let the exchange be the one that says there was nothing there.
+                self.log.error(
+                    "could not read the account to close at the end (%s); asking for the "
+                    "close anyway rather than assuming there is nothing to close",
+                    exc,
+                )
+                self._close_without_reading_first("end of run, account unreadable")
                 return None
             market = MarketView(
                 symbol=symbol,
@@ -665,20 +676,21 @@ class Engine:
         """
         if not self.state.halted:
             self.log.critical("HALTING: %s", reason)
-            self._flatten_for_halt()
+            self._close_without_reading_first("halting")
         self.state.halted = True
         self.state.halt_reason = reason
         self.state.halt_day = trading_day(self.clock())
         self._save_state()
 
-    def _flatten_for_halt(self) -> None:
-        """Close whatever is open, because the loop that guarded it is ending.
+    def _close_without_reading_first(self, why: str) -> None:
+        """Ask for the close without checking whether there is one to make.
 
-        No read comes first.  A halt is often caused by the very reads that
-        would answer "is anything open?", and skipping the close because that
-        read failed is how a position ends up unguarded.  ``close_position``
-        on a flat account is a no-op, so the cost of being wrong here is one
-        wasted call; the cost of the other mistake is the whole position.
+        Used where the loop is ending and the account cannot be trusted to
+        say what is open - which is exactly when it matters.  The reads that
+        would answer "is anything open?" are the reads that fail, and taking
+        their silence for a flat account is the mistake this avoids.
+        ``close_position`` on a flat account is a no-op, so being wrong here
+        costs one call; being wrong the other way costs the position.
         """
         symbol = self.config.trading.symbol
         try:
@@ -686,17 +698,18 @@ class Engine:
         except BrokerError as exc:
             # Loudest line the bot has, because now only a human can fix it.
             self.log.critical(
-                "HALT COULD NOT FLATTEN %s: %s. The stop was enforced by this loop "
-                "and the loop is stopping, so nothing is guarding this position any "
-                "more. Close it by hand in the exchange's own app, now.",
+                "COULD NOT CLOSE %s (%s): %s. The stop was enforced by this loop and "
+                "the loop is stopping, so nothing is guarding this position any more. "
+                "Close it by hand in the exchange's own app, now.",
                 symbol,
+                why,
                 exc,
             )
             return
         if receipt is None:
-            self.log.info("halt: nothing was open on %s", symbol)
+            self.log.info("%s: nothing was open on %s", why, symbol)
             return
-        self.log.critical("halt flattened %s before stopping: %s", symbol, receipt)
+        self.log.critical("%s: closed %s before stopping: %s", why, symbol, receipt)
 
     def resume(self) -> None:
         """Clear a halt (used by ``tradebot --resume``)."""
