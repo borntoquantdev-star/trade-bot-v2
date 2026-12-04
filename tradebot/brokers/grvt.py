@@ -143,6 +143,29 @@ def read_instrument(
         return fallback
 
 
+class SessionRefused(BrokerError):
+    """The reply is the shape a refused authenticated call comes back as.
+
+    The ccxt-compatible client does not raise when an authenticated POST
+    fails: it logs and hands back the envelope it would have filled in, with
+    nothing in it.  Reported as "no equity" that reads like the venue changed
+    its format, which sends you to the parsing code - the wrong place.  This
+    says what actually happened, so a retry (or a fresh login) is on the table
+    instead of a rewrite.
+    """
+
+
+def _is_empty_envelope(body: Mapping[str, Any]) -> bool:
+    """True when this is a ccxt envelope with no numbers in it."""
+    if not any(key in body for key in ("total", "free", "used")):
+        return False
+    for key in ("total", "free", "used"):
+        section = body.get(key)
+        if isinstance(section, Mapping) and any(v not in (None, "") for v in section.values()):
+            return False
+    return True
+
+
 def read_equity(payload: Mapping[str, Any], quote: str = "USDT") -> Decimal:
     """Pull account equity out of a balance reply."""
     raise_for_error(payload, "balance")
@@ -155,6 +178,12 @@ def read_equity(payload: Mapping[str, Any], quote: str = "USDT") -> Decimal:
         for ccy in (quote, "USD", "USDC"):
             if total.get(ccy) not in (None, ""):
                 return D(total[ccy])
+    if _is_empty_envelope(body):
+        raise SessionRefused(
+            "the balance call came back as an empty ccxt envelope (keys were "
+            f"{sorted(body)}): the authenticated request was refused, so there is "
+            "nothing to read. This is not a change of reply format."
+        )
     raise BrokerError(f"balance reply carried no equity; keys were {sorted(body)}")
 
 
@@ -170,7 +199,17 @@ def read_positions(payload: Any) -> dict[str, Position]:
         body = _unwrap(payload)
         rows = body.get("positions") if isinstance(body, Mapping) else None
         if rows is None:
-            rows = []
+            # A flat account still answers with "positions": [].  A reply with
+            # no such field at all did not come from a call that worked, and
+            # returning {} here would tell the engine it holds nothing - the
+            # most expensive lie this file could tell, because the engine would
+            # then stop guarding a position that is still open.
+            raise SessionRefused(
+                "the positions call came back with no positions field at all "
+                f"(keys were {sorted(body) if isinstance(body, Mapping) else type(body)}): "
+                "the authenticated request was refused. Refusing to report this as "
+                "a flat account."
+            )
     else:
         rows = payload or []
 
@@ -330,6 +369,8 @@ class GrvtBroker:
         self.settings = settings
         self.log = logger or logging.getLogger(__name__)
         self.client = client
+        self._injected = client is not None
+        self._session_opened_at = 0.0
         self._fallback = fallback_instrument
         self._instruments: dict[str, InstrumentSpec] = {}
 
@@ -395,12 +436,54 @@ class GrvtBroker:
                 "from, which would exclude a hosted bot. (3) If something has been logging "
                 "in in a loop, wait several minutes of complete quiet before trying again."
             )
+        self._session_opened_at = time.monotonic()
         self.log.info("connected to GRVT (%s)", self.settings.env)
 
     def _require_client(self) -> Any:
         if self.client is None:
             raise BrokerError("broker is not connected; call connect() first")
         return self.client
+
+    #: How long a session must have been in use before this broker will throw
+    #: it away and open another.  The comment in :meth:`connect` is the reason
+    #: there is a floor at all: logging in on every refused call is what gets a
+    #: key throttled, and a throttled key is refused from everywhere.  One new
+    #: session every few minutes is recovery; one per call is a self-inflicted
+    #: outage.
+    relogin_cooldown_seconds = 180.0
+
+    def _may_relogin(self) -> bool:
+        if self._injected:
+            return False  # somebody else owns this client; not ours to replace
+        age = time.monotonic() - self._session_opened_at
+        return age >= self.relogin_cooldown_seconds
+
+    def _retry_after_relogin(self, what: str, call: Any) -> Any:
+        """Run *call*, and if the session was refused, open one more and retry.
+
+        Exactly one retry.  A second refusal is reported as an ordinary read
+        failure so the engine's consecutive-error counter decides what to do,
+        rather than this method deciding that a venue having a bad minute is
+        the same thing as credentials being wrong.
+        """
+        try:
+            return call()
+        except SessionRefused as first:
+            if not self._may_relogin():
+                raise
+            self.log.warning(
+                "%s was refused (%s); opening one new GRVT session and retrying once",
+                what,
+                first,
+            )
+            self.client = None
+            self.connect()
+            try:
+                return call()
+            except SessionRefused as again:
+                raise BrokerError(
+                    f"{what} was refused again straight after a fresh login: {again}"
+                ) from again
 
     # --- reads -----------------------------------------------------------
 
@@ -441,12 +524,17 @@ class GrvtBroker:
     equity_includes_unrealized = False
 
     def fetch_equity(self) -> Decimal:
-        return read_equity(self._require_client().fetch_balance() or {})
+        return self._retry_after_relogin(
+            "the balance call",
+            lambda: read_equity(self._require_client().fetch_balance() or {}),
+        )
 
     def fetch_positions(self, symbol: str | None = None) -> dict[str, Position]:
-        client = self._require_client()
-        payload = client.fetch_positions([symbol] if symbol else [])
-        positions = read_positions(payload)
+        def read() -> dict[str, Position]:
+            client = self._require_client()
+            return read_positions(client.fetch_positions([symbol] if symbol else []))
+
+        positions = self._retry_after_relogin("the positions call", read)
         if symbol is not None:
             return {k: v for k, v in positions.items() if k == symbol}
         return positions

@@ -651,13 +651,52 @@ class Engine:
         return True
 
     def halt(self, reason: str) -> None:
-        """Stop trading until a human clears the state file."""
+        """Stop trading until a human clears the state file, and go flat first.
+
+        The stop loss lives in this loop: there is no resting order at the
+        venue to take over.  So a halt that leaves a position open, and then
+        lets the process exit, leaves that position with nothing watching it
+        at all - and an unwatched position has no floor under it.  Being flat
+        at a bad price is the smaller loss, every time.
+
+        ``/bot:panic`` gives a human the same rule in the same words: keep the
+        loop running, or flatten, and there is no third option.  This is the
+        bot holding itself to it.
+        """
         if not self.state.halted:
             self.log.critical("HALTING: %s", reason)
+            self._flatten_for_halt()
         self.state.halted = True
         self.state.halt_reason = reason
         self.state.halt_day = trading_day(self.clock())
         self._save_state()
+
+    def _flatten_for_halt(self) -> None:
+        """Close whatever is open, because the loop that guarded it is ending.
+
+        No read comes first.  A halt is often caused by the very reads that
+        would answer "is anything open?", and skipping the close because that
+        read failed is how a position ends up unguarded.  ``close_position``
+        on a flat account is a no-op, so the cost of being wrong here is one
+        wasted call; the cost of the other mistake is the whole position.
+        """
+        symbol = self.config.trading.symbol
+        try:
+            receipt = self.broker.close_position(symbol)
+        except BrokerError as exc:
+            # Loudest line the bot has, because now only a human can fix it.
+            self.log.critical(
+                "HALT COULD NOT FLATTEN %s: %s. The stop was enforced by this loop "
+                "and the loop is stopping, so nothing is guarding this position any "
+                "more. Close it by hand in the exchange's own app, now.",
+                symbol,
+                exc,
+            )
+            return
+        if receipt is None:
+            self.log.info("halt: nothing was open on %s", symbol)
+            return
+        self.log.critical("halt flattened %s before stopping: %s", symbol, receipt)
 
     def resume(self) -> None:
         """Clear a halt (used by ``tradebot --resume``)."""

@@ -591,14 +591,41 @@ def test_closing_is_not_asked_about_when_there_is_nothing_to_close(tmp_path):
     assert engine.strategy.exits_asked == 0
 
 
-def test_a_halted_bot_can_still_get_out(tmp_path):
+def test_a_halt_goes_flat_instead_of_leaving_the_position_unguarded(tmp_path):
     # A halt stops the bot taking new risk. If it also trapped the position
-    # the halt was meant to protect, the halt would be the danger.
+    # the halt was meant to protect, the halt would be the danger - and it
+    # would, because the stop is enforced by this loop and the loop is what
+    # a halt ends. So the halt itself gets out, without being asked.
     engine, broker, _ = make_engine(tmp_path, strategy=Exiter(reason=None))
     engine.tick()
-    engine.halt("daily loss limit")
-    engine.strategy.reason = "flattening after the halt"
+    assert broker.fetch_positions() != {}
 
+    engine.halt("daily loss limit")
+
+    assert broker.fetch_positions() == {}
+
+
+def test_a_halt_that_cannot_flatten_says_so_and_does_not_trap_the_position(tmp_path, caplog):
+    # The reads a halt is often caused by are the same reads a close needs,
+    # so the close can fail too. Then the only thing left that can help is a
+    # human, and the bot's job is to say so in the loudest line it has - and
+    # to still take the exit if a later tick manages one.
+    engine, broker, _ = make_engine(tmp_path, strategy=Exiter(reason=None))
+    engine.tick()
+    working_close = broker.close_position
+
+    def refuse(symbol=None):
+        raise BrokerError("exchange unreachable")
+
+    broker.close_position = refuse
+    with caplog.at_level(logging.CRITICAL, logger="tradebot.engine"):
+        engine.halt("daily loss limit")
+    broker.close_position = working_close
+
+    assert broker.fetch_positions() != {}, "the close was refused, so it is still open"
+    assert "Close it by hand" in caplog.text
+
+    engine.strategy.reason = "flattening after the halt"
     result = engine.tick()
     assert result.exit_reason == "flattening after the halt"
     assert broker.fetch_positions() == {}

@@ -11,6 +11,7 @@ from tradebot.brokers.base import BrokerAuthError, BrokerError
 from tradebot.brokers.grvt import (
     DEFAULT_MIN_NOTIONAL,
     GrvtBroker,
+    SessionRefused,
     numeric_client_order_id,
     raise_for_error,
     read_candles,
@@ -500,3 +501,117 @@ def test_connect_accepts_a_session_the_exchange_granted(monkeypatch):
     instance = _broker_without_a_client()
     instance.connect()
     assert instance.client is not None
+
+
+# --- a refused call must not read like a change of format ---------------
+
+#: What the ccxt client hands back when an authenticated POST is refused: the
+#: envelope it meant to fill in, with nothing in it.  Taken from a real halt
+#: on 4 December 2026, where it was reported as "carried no equity" and sent
+#: the reader to the parsing code for an hour.
+REFUSED_BALANCE = {
+    "info": {},
+    "timestamp": None,
+    "datetime": None,
+    "free": {},
+    "used": {},
+    "total": {},
+}
+
+
+def test_an_empty_envelope_is_reported_as_a_refusal_not_a_missing_field():
+    with pytest.raises(SessionRefused) as refused:
+        read_equity(REFUSED_BALANCE)
+    assert "refused" in str(refused.value)
+    assert "not a change of reply format" in str(refused.value)
+
+
+def test_a_balance_that_really_has_no_equity_is_still_a_plain_error():
+    # Keeps the two apart: an unknown shape is a parsing problem and should
+    # not make the broker throw a working session away.
+    with pytest.raises(BrokerError) as exc:
+        read_equity({"nothing": True})
+    assert not isinstance(exc.value, SessionRefused)
+
+
+def test_a_positions_reply_with_no_positions_field_is_never_read_as_flat():
+    # The dangerous one. A flat account answers "positions": []; a reply with
+    # no such field did not come from a call that worked, and calling that
+    # flat would stop the engine guarding a position that is still open.
+    with pytest.raises(SessionRefused):
+        read_positions({"info": {}, "timestamp": None})
+    assert read_positions({"positions": []}) == {}
+
+
+def test_a_refused_balance_opens_one_new_session_and_retries(monkeypatch):
+    _sdk_that_returns(monkeypatch, cookie="c")
+    instance = _broker_without_a_client()
+    instance.connect()
+    instance._session_opened_at -= instance.relogin_cooldown_seconds  # session is old enough
+
+    answers = [REFUSED_BALANCE, {"total_equity": "25000"}]
+    logins = []
+
+    class Flaky:
+        _cookie = "c"
+
+        def __init__(self, *_a, **_k):
+            logins.append(1)
+            self.markets = {}
+
+        def fetch_balance(self, type="sub-account"):  # noqa: A002
+            return answers.pop(0)
+
+    instance.client = Flaky()
+    monkeypatch.setattr("pysdk.grvt_ccxt.GrvtCcxt", Flaky)
+    logins.clear()  # the line above built one by hand; count only re-logins
+
+    assert instance.fetch_equity() == D(25000)
+    assert logins == [1], "exactly one fresh session, not one per call"
+
+
+def test_a_second_refusal_is_handed_to_the_engine_not_retried_again(monkeypatch):
+    _sdk_that_returns(monkeypatch, cookie="c")
+    instance = _broker_without_a_client()
+    instance.connect()
+    instance._session_opened_at -= instance.relogin_cooldown_seconds
+
+    class AlwaysRefused:
+        _cookie = "c"
+
+        def __init__(self, *_a, **_k):
+            self.markets = {}
+
+        def fetch_balance(self, type="sub-account"):  # noqa: A002
+            return REFUSED_BALANCE
+
+    instance.client = AlwaysRefused()
+    monkeypatch.setattr("pysdk.grvt_ccxt.GrvtCcxt", AlwaysRefused)
+
+    with pytest.raises(BrokerError) as exc:
+        instance.fetch_equity()
+    # Not SessionRefused any more: the counter in the engine decides from here,
+    # so one bad minute at the venue cannot be mistaken for bad credentials.
+    assert not isinstance(exc.value, SessionRefused)
+    assert "straight after a fresh login" in str(exc.value)
+
+
+def test_a_fresh_session_is_not_thrown_away_on_the_first_refusal(monkeypatch):
+    # The floor that keeps a refused call from turning into a login loop,
+    # which is what gets a key throttled.
+    _sdk_that_returns(monkeypatch, cookie="c")
+    instance = _broker_without_a_client()
+    instance.connect()  # opened just now, so under the cooldown
+
+    instance.client = type("C", (), {"fetch_balance": lambda self, type=None: REFUSED_BALANCE})()
+    with pytest.raises(SessionRefused):
+        instance.fetch_equity()
+
+
+def test_an_injected_client_is_never_replaced():
+    # The tests inject a stub, and so does the board. Replacing somebody
+    # else's client would be this broker reaching outside what it owns.
+    instance = broker(fetch_balance=REFUSED_BALANCE)
+    assert instance._may_relogin() is False
+    with pytest.raises(SessionRefused):
+        instance.fetch_equity()
