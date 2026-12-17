@@ -43,7 +43,10 @@ from typing import Any
 from .. import __version__, runs
 from ..backtest import run_backtest, summary, trade_table, write_json
 from ..backtest.runner import BacktestError
+from .._vendor.tradeade_gate import RiskGate
 from ..brokers.base import BrokerError
+from ..brokers.gated import GatedBroker, gate_is_configured, venue_endpoint
+from ..brokers.gated import bot_id as gate_bot_id
 from ..brokers.paper import PaperBroker, fixed_price, random_walk
 from ..brokers.public_price import live_mark_price
 from ..core.config import BotConfig, ConfigError, describe, load_config
@@ -271,6 +274,37 @@ def _make_broker(
     paper_price: str = "100000",
     paper_walk: str | None = None,
     paper_live: bool = False,
+    config_path: str | None = None,
+):
+    """The broker for this run, behind the app's risk gate when there is one.
+
+    The gate is opt-in by being there: no running app means no handshake file
+    and no wrapper, so a run started from a terminal is byte for byte the run
+    it was before.  Started by the app, every order this bot sends is one the
+    app saw and can refuse.
+    """
+    broker = _unwatched_broker(config, paper, log, paper_price, paper_walk, paper_live)
+    if not gate_is_configured():
+        return broker
+    gate = RiskGate(bot_id=gate_bot_id(config_path))
+    endpoint = None if paper else venue_endpoint(config.exchange, config.venue_name, broker)
+    log.info("orders go through the app's risk gate as %s", gate.bot_id)
+    return GatedBroker(
+        broker,
+        gate,
+        mode="paper" if paper else "testnet",
+        endpoint=endpoint,
+        logger=log,
+    )
+
+
+def _unwatched_broker(
+    config: BotConfig,
+    paper: bool,
+    log: logging.Logger,
+    paper_price: str,
+    paper_walk: str | None,
+    paper_live: bool,
 ):
     if paper:
         if paper_live:
@@ -388,7 +422,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         broker = _make_broker(
-            config, paper, log, args.paper_price, args.paper_walk, args.paper_live
+            config,
+            paper,
+            log,
+            args.paper_price,
+            args.paper_walk,
+            args.paper_live,
+            config_path=args.config,
         )
     except (BrokerError, ConfigError) as exc:
         log.error("%s", exc)

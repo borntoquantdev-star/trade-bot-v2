@@ -38,6 +38,7 @@ def setup_logger(
     formatter = logging.Formatter(FORMAT, DATE_FORMAT)
 
     if console:
+        _write_console_as_utf8()
         stream = logging.StreamHandler(sys.stdout)
         stream.setFormatter(formatter)
         stream.setLevel(level)
@@ -57,6 +58,27 @@ def setup_logger(
             logger.warning("logging to %s is not possible (%s); console only", path, exc)
 
     return logger
+
+
+def _write_console_as_utf8() -> None:
+    """Stop the console's own code page from eating characters.
+
+    A Windows console is usually not UTF-8, and a path holding a name written
+    in another script is a path every log line about it renders as question
+    marks.  That is not cosmetic: the line a person needs when something goes
+    wrong is the line naming the file.  Replacement rather than failure on the
+    way out, because a log line must never be the thing that ends a run.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            # A stream that will not take it - one already wrapped, a closed
+            # handle - keeps what it had.  Nothing here is worth a traceback.
+            pass
 
 
 __all__ = ["setup_logger"]

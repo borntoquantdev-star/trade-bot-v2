@@ -20,6 +20,7 @@ tradebot/
     paper.py      Offline simulator: powers --dry-run and the tests.
     grvt.py       GRVT. Imports its SDK lazily.
     hyperliquid.py  Hyperliquid. Imports its SDK lazily.
+    gated.py      Wraps any of them so the trading app sees every order.
     __init__.py   build_live_broker(): picks one from config.exchange.
   core/
     config.py     YAML + environment variables, validated.
@@ -33,6 +34,7 @@ tradebot/
     report.py     The text summary, and the JSON the dashboard reads.
   intervals.py    The one table of bar intervals.
   trace.py        Which lines one tick ran, for the board. Never required.
+  _vendor/        Copies of code owned elsewhere. Never edited here.
   runs.py         One line when a run starts, one when it ends.
   cli/main.py     Argument parsing and one-shot actions.
 ```
