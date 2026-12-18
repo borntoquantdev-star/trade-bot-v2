@@ -65,11 +65,16 @@ jobs:
         run: docker build -t tradebot:ci .
       - name: The GRVT SDK shipped, so the image can reach an exchange
         run: docker run --rm tradebot:ci python -c "import pysdk"
+      # The strategy is read from the config the build checked, not written
+      # here: when testnet.yaml moved from ping_pong to ma_cross this step
+      # kept opening check-ping_pong.json and stayed red for weeks.
       - name: The clearance the build earned shipped with it
         run: >-
           docker run --rm tradebot:ci python -c
-          "import json; r=json.load(open('/app/proof/check-ping_pong.json'));
-          assert r['passed'] is True, r; print('cleared for', r['market'])"
+          "import json, yaml;
+          s=yaml.safe_load(open('/app/config/testnet.yaml'))['trading']['strategy'];
+          r=json.load(open(f'/app/proof/check-{s}.json'));
+          assert r['passed'] is True, r; print('cleared', s, 'for', r['market'])"
       # The check stage's inputs are not supposed to survive into the image
       # that trades. If they start to, the stages have been collapsed.
       - name: The test fixtures did not ship
