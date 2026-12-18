@@ -335,9 +335,10 @@ class Engine:
                 positions = dict(self.broker.fetch_positions())
                 equity = self._mark_to_market(equity, price, positions)
             except BrokerAuthError as exc:
-                # Not a flaky read: the exchange will not accept us at all.
-                # Halt on the first one.  Trying again four more times is how
-                # a key gets throttled, and a throttled key fails everywhere.
+                # Not a flaky read: the exchange will not accept us at all,
+                # and a broker reopening a session has already waited and
+                # tried again before saying so.  Halt; logging in on every
+                # tick from here is how a key gets throttled everywhere.
                 self.halt(f"the exchange refused our credentials: {exc}")
                 return self._record(
                     TickResult(

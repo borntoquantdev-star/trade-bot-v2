@@ -35,7 +35,10 @@ class BrokerAuthError(BrokerError):
     repeated logins are what get an account rate-limited, after which the
     same key is refused even from a machine that worked a minute earlier.
     So the engine halts on this one instead of counting it towards
-    ``max_consecutive_errors``.
+    ``max_consecutive_errors``.  A broker reopening a session that was
+    working may try a few spaced-out logins before raising it (see
+    ``GrvtBroker.relogin_waits``); by the time it reaches the engine, waiting
+    has already been tried.
     """
 
 

@@ -12,6 +12,7 @@ from tradebot.brokers.grvt import (
     DEFAULT_MIN_NOTIONAL,
     GrvtBroker,
     SessionRefused,
+    describe_login_reply,
     numeric_client_order_id,
     raise_for_error,
     read_candles,
@@ -615,3 +616,120 @@ def test_an_injected_client_is_never_replaced():
     assert instance._may_relogin() is False
     with pytest.raises(SessionRefused):
         instance.fetch_equity()
+
+
+# --- a refused login says why, and a working key gets a few minutes ------
+
+#: GRVT's answer to a key used from an address it does not allow, measured
+#: from the VPS on 18 December 2026 with ``curl -6``.
+NOT_WHITELISTED = '{"status":"failure","error":"IP is not whitelisted"}'
+
+
+def test_a_refused_login_is_described_with_the_exchanges_own_words():
+    line = describe_login_reply(403, {"CF-Ray": "a6bd-SIN"}, NOT_WHITELISTED)
+    assert "HTTP 403" in line
+    assert "IP is not whitelisted" in line
+    assert "cf-ray a6bd-SIN" in line
+
+
+def test_a_login_reply_never_carries_the_key_or_a_successful_body():
+    echoed = describe_login_reply(403, {}, '{"error":"bad key sekrit-123"}', "sekrit-123")
+    assert "sekrit-123" not in echoed
+    # A successful body names the account, and the board shows this text.
+    accepted = describe_login_reply(200, {}, '{"funding_account_address":"0xabc"}', "k")
+    assert "0xabc" not in accepted
+    assert "accepted" in accepted
+
+
+def test_a_long_refusal_is_cut_short():
+    line = describe_login_reply(403, {}, "<html>" + "x" * 5000 + "</html>")
+    assert len(line) < 300
+
+
+def _sdk_whose_logins_go(monkeypatch, cookies, balances=()):
+    """A fake SDK whose successive logins get these cookies (None = refused).
+
+    Every session it opens answers the balance call from *balances*, in
+    order, whichever session asks.
+    """
+    _sdk_that_returns(monkeypatch, None)
+    logins = []
+    answers = list(balances)
+
+    class Client:
+        def __init__(self, *_a, **_k):
+            logins.append(1)
+            self._cookie = cookies.pop(0)
+            self.markets = {}
+
+        def fetch_balance(self, type="sub-account"):  # noqa: A002
+            return answers.pop(0)
+
+    monkeypatch.setattr("pysdk.grvt_ccxt.GrvtCcxt", Client)
+    return logins
+
+
+def _broker_that_sleeps_into(naps):
+    instance = _broker_without_a_client()
+    instance._sleep = naps.append
+    # Never the network, whatever is installed: this is what GRVT said.
+    instance._login_reply = lambda: (403, {"cf-ray": "r1"}, NOT_WHITELISTED)
+    return instance
+
+
+def test_a_refused_login_at_start_up_says_what_the_exchange_answered(monkeypatch):
+    _sdk_whose_logins_go(monkeypatch, [None])
+    naps = []
+    instance = _broker_that_sleeps_into(naps)
+    with pytest.raises(BrokerAuthError) as caught:
+        instance.connect()
+    assert "IP is not whitelisted" in str(caught.value)
+    assert naps == [], "starting up must answer at once: there a refusal is usually a wrong key"
+
+
+def test_a_session_refused_mid_run_waits_and_logs_in_again(monkeypatch):
+    # 7 December 2026: one refused re-login halted the bot with a position
+    # open, and the same key was accepted from the same machine minutes later.
+    logins = _sdk_whose_logins_go(
+        monkeypatch,
+        ["c", None, None, "c"],
+        balances=[REFUSED_BALANCE, {"total_equity": "25000"}],
+    )
+    naps = []
+    instance = _broker_that_sleeps_into(naps)
+    instance.connect()
+    instance._session_opened_at -= instance.relogin_cooldown_seconds
+
+    assert instance.fetch_equity() == D(25000)
+    assert len(logins) == 4, "the start-up login, two refused, one accepted"
+    assert naps == list(instance.relogin_waits[:2])
+
+
+def test_a_key_refused_for_every_wait_still_halts_and_says_so(monkeypatch):
+    tries = len(GrvtBroker.relogin_waits) + 1
+    logins = _sdk_whose_logins_go(monkeypatch, ["c"] + [None] * tries, [REFUSED_BALANCE])
+    naps = []
+    instance = _broker_that_sleeps_into(naps)
+    instance.connect()
+    instance._session_opened_at -= instance.relogin_cooldown_seconds
+
+    with pytest.raises(BrokerAuthError) as caught:
+        instance.fetch_equity()
+    assert f"{tries} logins" in str(caught.value)
+    assert "IP is not whitelisted" in str(caught.value)
+    assert naps == list(instance.relogin_waits)
+    assert len(logins) == 1 + tries, "no login beyond the schedule"
+    assert instance.client is None
+
+
+def test_failing_to_learn_why_never_changes_what_happens(monkeypatch):
+    _sdk_whose_logins_go(monkeypatch, [None])
+    instance = _broker_without_a_client()
+
+    def broken():
+        raise ConnectionError("no route")
+
+    instance._login_reply = broken
+    with pytest.raises(BrokerAuthError) as caught:
+        instance.connect()
+    assert "reason not recorded" in str(caught.value)

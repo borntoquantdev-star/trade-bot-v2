@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
@@ -141,6 +141,41 @@ def read_instrument(
         )
     except ValueError:
         return fallback
+
+
+#: How much of a refused login's reply goes into the log and the halt reason.
+LOGIN_REPLY_LIMIT = 200
+
+
+def describe_login_reply(
+    status: int, headers: Mapping[str, str], body: str, secret: str = ""
+) -> str:
+    """What the login endpoint answered, as one line that is safe to log.
+
+    Written after the halt of 7 December 2026.  The SDK logged
+    ``<Response [403]>`` and nothing more, and a key that was refused at
+    16:53 UTC was accepted from the same machine at 16:59 - so afterwards
+    nobody could say whether GRVT had answered "IP is not whitelisted",
+    Cloudflare had blocked the address, or something else.  The reply
+    itself settles that, and costs nothing to keep.
+
+    Only a failure's body is quoted.  A successful login's body names the
+    account, and the board shows this text to everyone who can open it.
+    The key is masked in case a reply ever echoes it back.
+    """
+    parts = [f"HTTP {status}"]
+    if status >= 400:
+        text = " ".join(body.split())
+        if secret:
+            text = text.replace(secret, "***")
+        text = text[:LOGIN_REPLY_LIMIT]
+        parts.append(f"body {text}" if text else "empty body")
+    else:
+        parts.append("a second login a moment later was accepted")
+    ray = next((str(v) for k, v in headers.items() if k.lower() == "cf-ray"), "")
+    if ray:
+        parts.append(f"cf-ray {ray}")
+    return ", ".join(parts)
 
 
 class SessionRefused(BrokerError):
@@ -365,12 +400,16 @@ class GrvtBroker:
         logger: logging.Logger | None = None,
         client: Any = None,
         fallback_instrument: InstrumentSpec | None = None,
+        sleeper: Callable[[float], None] | None = None,
     ) -> None:
         self.settings = settings
         self.log = logger or logging.getLogger(__name__)
         self.client = client
         self._injected = client is not None
+        self._sleep = sleeper or time.sleep
         self._session_opened_at = 0.0
+        #: The exchange's own answer to the last refused login, for the log.
+        self.last_login_refusal = ""
         self._fallback = fallback_instrument
         self._instruments: dict[str, InstrumentSpec] = {}
 
@@ -425,9 +464,11 @@ class GrvtBroker:
         # on every single call - the exact traffic that gets a key throttled.
         if getattr(self.client, "_cookie", None) is None:
             self.client = None
+            self.last_login_refusal = self._why_login_was_refused()
             raise BrokerAuthError(
-                f"GRVT issued no session cookie for this key on {self.settings.env}, "
-                "so the login was refused. The bot stops here rather than retrying, "
+                f"GRVT issued no session cookie for this key on {self.settings.env} "
+                f"({self.last_login_refusal}), so the login was refused. The bot stops "
+                "here rather than logging in again in a loop, "
                 "because repeated logins are what get an account rate-limited - and a "
                 "throttled key is then refused even from a machine that worked minutes "
                 "earlier. Check in this order: (1) run `tradebot --doctor --live --config "
@@ -438,6 +479,78 @@ class GrvtBroker:
             )
         self._session_opened_at = time.monotonic()
         self.log.info("connected to GRVT (%s)", self.settings.env)
+
+    def _login_reply(self) -> tuple[int, Mapping[str, str], str]:
+        """POST the key to the login endpoint once and hand back the raw reply."""
+        import requests  # noqa: PLC0415  (the SDK's own dependency, lazy like it)
+        from pysdk.grvt_ccxt_env import GrvtEnv, get_grvt_endpoint  # noqa: PLC0415
+
+        reply = requests.post(
+            get_grvt_endpoint(GrvtEnv(self.settings.env), "AUTH"),
+            json={"api_key": self.settings.api_key.reveal()},
+            timeout=5,
+        )
+        return reply.status_code, reply.headers, reply.text
+
+    def _why_login_was_refused(self) -> str:
+        """Ask the login endpoint once more, only to record what it says.
+
+        One extra login per refusal, which is nothing beside the ten thousand
+        GRVT allows; without it the log holds ``<Response [403]>`` and the
+        cause has to be guessed.  This never raises: failing to learn the
+        reason must not change what the bot does next.
+        """
+        try:
+            status, headers, body = self._login_reply()
+        except ImportError:
+            return "reason not recorded: the SDK's login endpoint could not be found"
+        except Exception as exc:  # noqa: BLE001 - any failure here is only a lost reason
+            return f"reason not recorded: asking again failed with {type(exc).__name__}"
+        return describe_login_reply(status, headers, body, self.settings.api_key.reveal())
+
+    #: Waits, in seconds, between logins when a session that was working has
+    #: to be reopened and the exchange refuses it.  On 7 December 2026 a
+    #: re-login was refused with 403 and the bot halted holding a position;
+    #: the same key from the same machine was accepted six minutes later.  A
+    #: key that worked an hour ago is far more likely to be meeting a bad
+    #: minute at the exchange than to have gone bad, so a run gives it about
+    #: seven minutes before halting.  Four logins in that time is nowhere
+    #: near a rate limit.  Starting up does not wait: there a refusal is
+    #: usually a wrong key, and the person is watching for the answer.
+    relogin_waits: tuple[float, ...] = (30.0, 120.0, 300.0)
+
+    def _reopen_session(self) -> None:
+        """Open a new session in place of a refused one, waiting between tries.
+
+        Blocks the loop while it waits, which costs nothing: with no session
+        there is no tick that could run.  A host that stops the container in
+        the meantime ends it mid-wait, which is no worse than halting.
+        """
+        tries = len(self.relogin_waits) + 1
+        for attempt in range(1, tries + 1):
+            self.client = None
+            try:
+                self.connect()
+            except BrokerAuthError as exc:
+                if attempt == tries:
+                    minutes = sum(self.relogin_waits) / 60
+                    raise BrokerAuthError(
+                        f"{tries} logins over {minutes:.1f} minutes were all refused, so "
+                        f"this is not one bad minute at the exchange. The last: {exc}"
+                    ) from exc
+                wait = self.relogin_waits[attempt - 1]
+                self.log.warning(
+                    "login %s of %s refused (%s); trying again in %.0fs",
+                    attempt,
+                    tries,
+                    self.last_login_refusal,
+                    wait,
+                )
+                self._sleep(wait)
+            else:
+                if attempt > 1:
+                    self.log.warning("GRVT accepted login %s of %s", attempt, tries)
+                return
 
     def _require_client(self) -> Any:
         if self.client is None:
@@ -461,7 +574,10 @@ class GrvtBroker:
     def _retry_after_relogin(self, what: str, call: Any) -> Any:
         """Run *call*, and if the session was refused, open one more and retry.
 
-        Exactly one retry.  A second refusal is reported as an ordinary read
+        Exactly one retry of the call; reopening the session may take a few
+        spaced-out logins (:meth:`_reopen_session`), and if none is accepted
+        that is a :class:`BrokerAuthError`.  A second refusal of the call
+        itself is reported as an ordinary read
         failure so the engine's consecutive-error counter decides what to do,
         rather than this method deciding that a venue having a bad minute is
         the same thing as credentials being wrong.
@@ -476,8 +592,7 @@ class GrvtBroker:
                 what,
                 first,
             )
-            self.client = None
-            self.connect()
+            self._reopen_session()
             try:
                 return call()
             except SessionRefused as again:
