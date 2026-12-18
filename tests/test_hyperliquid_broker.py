@@ -13,6 +13,8 @@ from tradebot.brokers.base import BrokerError
 from tradebot.brokers.hyperliquid import (
     DEFAULT_MIN_NOTIONAL,
     HyperliquidBroker,
+    RunningTotal,
+    fill_realized,
     instrument_from_universe,
     read_candles,
     read_equity,
@@ -112,6 +114,19 @@ class StubInfo:
     def candles_snapshot(self, name, interval, start, end):
         self.calls.append(("candles_snapshot", (name, interval, start, end)))
         return self.payloads.get("candles_snapshot", CANDLES)
+
+    def user_fills_by_time(self, address, start_time, end_time=None, aggregate_by_time=False):
+        self.calls.append(("user_fills_by_time", (address, start_time)))
+        return self._page("fills", start_time)
+
+    def user_funding_history(self, user, startTime, endTime=None):  # noqa: N803 - the SDK's
+        self.calls.append(("user_funding_history", (user, startTime)))
+        return self._page("funding", startTime)
+
+    def _page(self, name, start):
+        """Like the venue: rows from *start* inclusive, oldest first, one page."""
+        rows = sorted(self.payloads.get(name, []), key=lambda row: row["time"])
+        return [row for row in rows if row["time"] >= start][: self.payloads.get("page", 2000)]
 
 
 class StubCloid:
@@ -534,3 +549,65 @@ def test_the_base_url_follows_the_network():
         hyperliquid={"network": "mainnet", "account_address": ADDRESS, "api_wallet_key": "0xkey"}
     )
     assert mainnet.base_url == "https://api.hyperliquid.xyz"
+
+
+# --- what a session realized ------------------------------------------------
+
+T0 = 4_000_000_000_000  # after any connect() a test can make
+
+
+def a_fill(tid, time, coin="BTC", closed="0.0", fee="0.0", fee_token="USDC"):
+    return {
+        "tid": tid,
+        "time": time,
+        "coin": coin,
+        "closedPnl": closed,
+        "fee": fee,
+        "feeToken": fee_token,
+    }
+
+
+def a_funding(time, coin, usdc):
+    return {
+        "time": time,
+        "hash": "0x" + "0" * 64,
+        "delta": {"type": "funding", "coin": coin, "usdc": usdc, "szi": "1", "fundingRate": "0"},
+    }
+
+
+def test_realized_is_closed_pnl_less_fees_plus_funding_on_our_perps_only():
+    info = StubInfo(
+        fills=[
+            a_fill(1, T0, closed="0.0", fee="0.09"),  # opens: the fee is the whole cost
+            a_fill(2, T0 + 1, closed="12.5", fee="0.1"),
+            a_fill(3, T0 + 2, coin="@107", closed="100", fee="1"),  # spot, not ours
+        ],
+        funding=[a_funding(T0 + 3, "BTC", " -0.11"), a_funding(T0 + 3, "ETH", "0.29")],
+    )
+
+    assert broker(info=info).fetch_realized_pnl() == D("12.49")
+
+
+@pytest.mark.parametrize("page", [3, 4, 2000])
+def test_every_fill_is_counted_once_however_the_pages_fall(page):
+    # Never more rows in one millisecond than a page holds; see RunningTotal.
+    fills = [a_fill(1, T0, fee="1"), a_fill(2, T0 + 1, fee="1"), a_fill(3, T0 + 1, fee="1")]
+    info = StubInfo(fills=fills, page=page)
+    total = RunningTotal(T0, page=page)
+
+    def catch_up():
+        return total.catch_up(
+            lambda start: info._page("fills", start), lambda row: str(row["tid"]), fill_realized
+        )
+
+    assert catch_up() == D("-3")
+    fills.append(a_fill(4, T0 + 1, fee="1"))  # same block as the last ones
+    fills.append(a_fill(5, T0 + 2, fee="1"))
+    assert catch_up() == D("-5")
+    assert catch_up() == D("-5")
+
+
+def test_history_from_before_the_session_is_not_charged_to_it():
+    info = StubInfo(fills=[a_fill(1, 1_000, closed="-500")])
+
+    assert broker(info=info).fetch_realized_pnl() == D("0")

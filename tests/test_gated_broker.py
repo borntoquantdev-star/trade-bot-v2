@@ -216,3 +216,36 @@ def test_an_answer_nobody_can_read_refuses_entries_and_never_blocks_a_close(
 
     assert inner.placed == []
     assert inner.closed == [SYMBOL]
+
+
+class LedgerBroker(FakeBroker):
+    """A venue whose equity carries open profit, but which keeps a ledger."""
+
+    equity_includes_unrealized = True
+
+    def __init__(self):
+        super().__init__()
+        self.realized = D("0")
+        self.ledger_down = False
+
+    def fetch_realized_pnl(self) -> Decimal:
+        if self.ledger_down:
+            raise BrokerError("info endpoint timed out")
+        return self.realized
+
+
+def test_a_broker_with_a_ledger_is_seen_by_the_daily_loss_and_a_missed_read_is_not_lost():
+    inner = LedgerBroker()
+    gate = FakeGate()
+    broker = GatedBroker(inner, gate)
+    broker.connect()
+
+    inner.realized = D("-10")
+    inner.ledger_down = True
+    broker.place_order(an_order())
+    inner.ledger_down = False
+    inner.realized = D("-15")
+    broker.place_order(an_order())
+
+    assert [permit.realized_pnl for permit in gate.settled] == [0.0, -15.0]
+    assert len(inner.placed) == 2

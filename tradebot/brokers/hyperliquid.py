@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
@@ -47,6 +47,11 @@ PRICE_SIG_FIGS = 5
 #: The docs do not state a minimum as a rule, but the exchange answers
 #: "Order must have minimum value of $10." Used only as a fallback default.
 DEFAULT_MIN_NOTIONAL = D(10)
+
+#: Rows in one page of account history.  The docs say 2000 for fills and 500
+#: for any time-range reply; the smaller is the one a short page is judged by,
+#: because judging by the larger would stop early whenever the smaller is true.
+HISTORY_PAGE = 500
 
 #: Intervals the candle endpoint accepts.
 INTERVALS = (*SHARED_INTERVALS, "1M")
@@ -259,6 +264,85 @@ def read_order_result(payload: Any) -> tuple[str, bool]:
     )
 
 
+def fill_realized(fill: Mapping[str, Any]) -> Decimal:
+    """What one fill realized: its closed P&L less its fee.
+
+    ``closedPnl`` is gross.  Measured on mainnet, 18 December 2026: every fill
+    that opened a position from flat carried a fee and a ``closedPnl`` of 0.0,
+    so the fee is not in it and has to come off here.  A fee paid in anything
+    but USDC is not money this total can add up, and is left out.
+    """
+    if not isinstance(fill, Mapping):
+        raise BrokerError(f"fill: expected a mapping, got {type(fill).__name__}")
+    realized = D(fill.get("closedPnl") or 0)
+    if str(fill.get("feeToken") or "USDC").strip() == "USDC":
+        realized -= D(fill.get("fee") or 0)
+    return realized
+
+
+def funding_received(entry: Mapping[str, Any]) -> Decimal:
+    """What one funding payment changed the account by.
+
+    ``delta.usdc`` is already signed from the account's side: a short paid a
+    positive rate shows a positive amount, a long a negative one.
+    """
+    delta = entry.get("delta") if isinstance(entry, Mapping) else None
+    if not isinstance(delta, Mapping):
+        raise BrokerError(f"funding entry has no delta: {entry!r}")
+    return D(str(delta.get("usdc") or 0).strip())
+
+
+class RunningTotal:
+    """A sum over an account history the venue serves in time-ordered pages.
+
+    The venue answers "everything from ``startTime``, inclusive", a page at a
+    time, so each catch-up asks from the latest time already counted and skips
+    the rows it has seen at exactly that time.  Only those need remembering:
+    nothing older can come back.  A page is counted whole or not at all, so a
+    read that fails half way leaves the total where the last good page did.
+
+    One limit is the venue's own: a single millisecond holding more rows than
+    a page has no way to ask for the rest.  One account's fills in one block
+    are counted in tens, and a page holds hundreds.
+    """
+
+    def __init__(self, since_ms: int, page: int = HISTORY_PAGE, max_pages: int = 20) -> None:
+        self.total = ZERO
+        self._cursor = since_ms
+        self._seen_at_cursor: set[str] = set()
+        self._page = page
+        self._max_pages = max_pages
+
+    def catch_up(
+        self,
+        fetch: Callable[[int], Any],
+        identity: Callable[[Mapping[str, Any]], str],
+        amount: Callable[[Mapping[str, Any]], Decimal],
+    ) -> Decimal:
+        start = self._cursor
+        for _ in range(self._max_pages):
+            rows = fetch(start)
+            if not isinstance(rows, list):
+                raise BrokerError(f"account history: expected a list, got {type(rows).__name__}")
+            fresh = [row for row in rows if identity(row) not in self._seen_at_cursor]
+            if fresh:
+                counted = sum((amount(row) for row in fresh), ZERO)
+                latest = max(int(row["time"]) for row in fresh)
+                self.total += counted
+                if latest > self._cursor:
+                    self._cursor = latest
+                    self._seen_at_cursor = set()
+                self._seen_at_cursor |= {
+                    identity(row) for row in fresh if int(row["time"]) == self._cursor
+                }
+            if len(rows) < self._page:
+                break
+            # A full page, so there may be more.  One that brought nothing new
+            # was all rows already counted at the latest time; step past it.
+            start = self._cursor if fresh else self._cursor + 1
+        return self.total
+
+
 # --- the broker -------------------------------------------------------------
 
 
@@ -290,6 +374,8 @@ class HyperliquidBroker:
         self._universe: dict[str, dict[str, Any]] = {}
         self._instruments: dict[str, InstrumentSpec] = {}
         self._cloid_factory: Any = None
+        self._fills: RunningTotal | None = None
+        self._funding: RunningTotal | None = None
 
     # --- lifecycle -------------------------------------------------------
 
@@ -310,6 +396,11 @@ class HyperliquidBroker:
             self._build_clients()
 
         self._universe = read_universe(self.info.meta())
+        # What this session realizes is counted from here, so a run is not
+        # charged for whatever the account did before it started.
+        started = int(time.time() * 1000)
+        self._fills = RunningTotal(started)
+        self._funding = RunningTotal(started)
         self.log.info(
             "connected to Hyperliquid %s, %s perp markets, account %s",
             self.settings.network,
@@ -409,6 +500,44 @@ class HyperliquidBroker:
     def fetch_equity(self) -> Decimal:
         state = self._require_info().user_state(self.settings.account_address.reveal())
         return read_equity(state)
+
+    def fetch_realized_pnl(self) -> Decimal:
+        """What this session has realized: closed P&L less fees, plus funding.
+
+        A running total from :meth:`connect`, read from the account's fills
+        and funding payments rather than from equity, because this venue's
+        equity carries open profit and the two cannot be told apart there.
+        Only this venue's perps count; a spot fill on the same account is
+        somebody else's trade.
+        """
+        if self._fills is None or self._funding is None:
+            raise BrokerError("broker is not connected; call connect() first")
+        info = self._require_info()
+        address = self.settings.account_address.reveal()
+        markets = self._universe
+
+        def ours(amount: Callable[[Mapping[str, Any]], Decimal]) -> Any:
+            def counted(row: Mapping[str, Any]) -> Decimal:
+                coin = row.get("coin") or (row.get("delta") or {}).get("coin")
+                return amount(row) if coin in markets else ZERO
+
+            return counted
+
+        def payment(row: Mapping[str, Any]) -> str:
+            # One payment per coin per funding time; the hash alone is shared.
+            return f"{row.get('time')}:{row.get('hash')}:{(row.get('delta') or {}).get('coin')}"
+
+        fills = self._fills.catch_up(
+            lambda start: info.user_fills_by_time(address, start),
+            lambda row: str(row.get("tid")),
+            ours(fill_realized),
+        )
+        funding = self._funding.catch_up(
+            lambda start: info.user_funding_history(address, start),
+            payment,
+            ours(funding_received),
+        )
+        return fills + funding
 
     def fetch_positions(self, symbol: str | None = None) -> dict[str, Position]:
         state = self._require_info().user_state(self.settings.account_address.reveal())

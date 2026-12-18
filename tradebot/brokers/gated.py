@@ -121,7 +121,8 @@ class GatedBroker:
 
     def connect(self) -> None:
         self._inner.connect()
-        self._pnl_baseline = self._cumulative_pnl()
+        if self._can_measure():
+            self._pnl_baseline = self._cumulative_pnl()
 
     def place_order(self, order: SizedOrder) -> OrderReceipt:
         """Ask, send, report.  A refusal means nothing reached the venue."""
@@ -226,30 +227,44 @@ class GatedBroker:
 
     # -- what this bot has lost -------------------------------------------
 
-    def _cumulative_pnl(self) -> Decimal | None:
-        """A running total whose movement is realized money, or None.
+    def _can_measure(self) -> bool:
+        """Does the broker have a running total whose movement is realized money?
 
-        Two kinds of broker can answer.  One keeps a realized total of its
-        own.  The other moves its equity only when a position closes - which
-        is what ``equity_includes_unrealized = False`` means - so its equity
-        is such a total under another name.  A broker whose equity already
-        carries open profit cannot separate the two here, and says so once.
+        Three kinds do.  One keeps a realized total of its own, as an
+        attribute or as a read of the venue's own ledger.  The other moves its
+        equity only when a position closes - which is what
+        ``equity_includes_unrealized = False`` means - so its equity is such a
+        total under another name.  A broker whose equity already carries open
+        profit, and has no ledger to read, cannot separate the two.
         """
+        inner = self._inner
+        if isinstance(getattr(inner, "realized_pnl", None), Decimal):
+            return True
+        if callable(getattr(inner, "fetch_realized_pnl", None)):
+            return True
+        return not getattr(inner, "equity_includes_unrealized", True)
+
+    def _cumulative_pnl(self) -> Decimal | None:
+        """The running total now, or None when this read failed."""
         realized = getattr(self._inner, "realized_pnl", None)
         if isinstance(realized, Decimal):
             return realized
-        if getattr(self._inner, "equity_includes_unrealized", True):
-            return None
         try:
-            return self._inner.fetch_equity()
-        except BrokerError:
-            # A read that failed is not a loss.  The next settle picks up
-            # whatever moved in between, because the baseline did not change.
+            reader = getattr(self._inner, "fetch_realized_pnl", None)
+            return reader() if callable(reader) else self._inner.fetch_equity()
+        except Exception as problem:
+            # This runs after the venue has the order, so it must not raise.
+            # A read that failed is not a loss either: the baseline stays put
+            # and the next order reports whatever moved in between.
+            self._log.warning(
+                "could not read what %s has realized (%s); the next order reports it",
+                getattr(self._inner, "name", "this broker"),
+                problem,
+            )
             return None
 
     def _realized_since_last_order(self) -> float:
-        current = self._cumulative_pnl()
-        if current is None:
+        if not self._can_measure():
             if not self._said_it_cannot_measure:
                 self._said_it_cannot_measure = True
                 self._log.warning(
@@ -258,6 +273,9 @@ class GatedBroker:
                     "loss limit cannot see this bot; the venue's own limits still can.",
                     getattr(self._inner, "name", "this broker"),
                 )
+            return 0.0
+        current = self._cumulative_pnl()
+        if current is None:
             return 0.0
         if self._pnl_baseline is None:
             self._pnl_baseline = current
