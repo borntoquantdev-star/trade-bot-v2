@@ -4,13 +4,25 @@ Offline.  The gate is a stand-in with the real client's two methods, because
 what is worth pinning here is the wrapper's decisions, not HTTP.
 """
 
+import json
+import os
+import subprocess
+import sys
+import threading
 from decimal import Decimal
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from tradebot._vendor.tradeade_gate import GateRefused, GateUnavailable, Permit
+from tradebot._vendor.tradeade_gate import (
+    PROTOCOL,
+    GateRefused,
+    GateUnavailable,
+    Permit,
+    RiskGate,
+)
 from tradebot.brokers.base import BrokerError, OrderReceipt
-from tradebot.brokers.gated import GatedBroker
+from tradebot.brokers.gated import GatedBroker, gate_is_configured
 from tradebot.money import D
 from tradebot.types import Side, SizedOrder
 
@@ -133,3 +145,74 @@ def test_reads_pass_through_untouched():
 
     assert broker.fetch_equity() == D("1000")
     assert broker.name == "fake"
+
+
+def a_pid_that_has_exited() -> int:
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    child.wait()
+    return child.pid
+
+
+def write_handshake(directory, pid: int, port: int = 1) -> object:
+    path = directory / "gate.json"
+    handshake = {"protocol": PROTOCOL, "host": "127.0.0.1", "port": port, "token": "t", "pid": pid}
+    path.write_text(json.dumps(handshake), encoding="utf-8")
+    return path
+
+
+def test_a_handshake_left_behind_by_an_app_that_died_is_no_gate(tmp_path):
+    assert gate_is_configured(write_handshake(tmp_path, a_pid_that_has_exited())) is False
+    assert gate_is_configured(write_handshake(tmp_path, os.getpid())) is True
+
+
+def test_a_bot_the_app_started_asks_even_when_no_app_is_left(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRADEADE_BOT_ID", "grvt-demo")
+
+    assert gate_is_configured(tmp_path / "gate.json") is True
+
+
+@pytest.fixture
+def a_gate_that_answers(tmp_path):
+    """A loopback gate that answers every request with one fixed body."""
+    answers: list[bytes] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802 - the name http.server calls
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(answers[0])
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    path = write_handshake(tmp_path, os.getpid(), port=server.server_address[1])
+
+    def gate(body: bytes) -> RiskGate:
+        answers[:] = [body]
+        return RiskGate(bot_id="test-bot", gate_file=path, timeout=2.0)
+
+    yield gate
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [b'{"allow": true}', b"<html>not the gate</html>", b"[]"],
+    ids=["allow with no token", "not JSON", "not an object"],
+)
+def test_an_answer_nobody_can_read_refuses_entries_and_never_blocks_a_close(
+    a_gate_that_answers, body
+):
+    inner = FakeBroker()
+    broker = GatedBroker(inner, a_gate_that_answers(body))
+
+    with pytest.raises(BrokerError):
+        broker.place_order(an_order())
+    broker.close_position(SYMBOL)
+
+    assert inner.placed == []
+    assert inner.closed == [SYMBOL]

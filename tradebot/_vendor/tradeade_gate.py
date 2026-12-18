@@ -19,9 +19,10 @@ There is no real-money mode. An order that names a venue must name one the gate
 knows to be a testnet, and `endpoint` is how it names it; an order that names
 none is a paper order and may reach no venue at all.
 
-It fails closed. If the app is not running, or the handshake file is missing, or
-the protocol is one this client was not written against, `check()` raises and
-the order must not be placed.
+It fails closed. If the app is not running, or the handshake file is missing or
+was left behind by an app that has since died, or the protocol is one this
+client was not written against, or the answer is not one it understands,
+`check()` raises `GateUnavailable` and the order must not be placed.
 
     from tradeade_gate import RiskGate, GateError
 
@@ -51,6 +52,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -105,6 +107,91 @@ def _gate_file() -> Path:
     return base / "gate.json"
 
 
+def _process_is_alive(pid: int) -> bool:
+    """Whether `pid` names a process that has not exited.
+
+    Every doubt answers yes. A yes keeps a stale file looking live, which costs
+    a refused order; a wrong no would let a bot decide there is no gate at all.
+    """
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        process_query_limited_information = 0x1000
+        error_invalid_parameter = 87
+        still_active = 259
+        handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+        if not handle:
+            # 87 is the one answer that means no such process; access denied
+            # means it exists and belongs to someone else.
+            return ctypes.get_last_error() != error_invalid_parameter
+        try:
+            code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return True
+            return code.value == still_active
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _read_handshake(path: Path) -> dict[str, Any]:
+    """The handshake, if it was written by an app that is still running."""
+    try:
+        handshake = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as error:
+        raise GateUnavailable(
+            f"no gate at {path}: start TradeADE and enable the Trading Core plugin"
+        ) from error
+    except (OSError, ValueError) as error:
+        raise GateUnavailable(f"unreadable gate file at {path}: {error}") from error
+    if not isinstance(handshake, dict):
+        raise GateUnavailable(f"unreadable gate file at {path}: not a JSON object")
+    if handshake.get("protocol") != PROTOCOL:
+        raise GateUnavailable(
+            f"gate speaks protocol {handshake.get('protocol')}, this client speaks {PROTOCOL}"
+        )
+    host, port, token = handshake.get("host"), handshake.get("port"), handshake.get("token")
+    if not (isinstance(host, str) and isinstance(port, int) and isinstance(token, str)):
+        raise GateUnavailable(f"gate file at {path} is missing its host, port or token")
+    pid = handshake.get("pid")
+    if isinstance(pid, int) and not _process_is_alive(pid):
+        # The app removes the file when it stops cleanly; a kill or a crash
+        # leaves it behind, naming a port nothing listens on.
+        raise GateUnavailable(
+            f"gate file at {path} was left by an app that is no longer running (pid {pid})"
+        )
+    return handshake
+
+
+def gate_is_running(gate_file: Optional[Path] = None) -> bool:
+    """Whether a running app has published a gate this client can talk to.
+
+    Reads the handshake file only; nothing is sent. A bot uses this to decide
+    whether to ask at all. Once it has decided to ask, every failure to get an
+    answer is a refusal.
+    """
+    try:
+        _read_handshake(gate_file or _gate_file())
+    except GateUnavailable:
+        return False
+    return True
+
+
 class RiskGate:
     """Talks to the loopback endpoint the TradeADE app publishes.
 
@@ -127,22 +214,11 @@ class RiskGate:
     # -- plumbing ---------------------------------------------------------
 
     def _handshake(self) -> dict[str, Any]:
-        path = self._gate_file or _gate_file()
-        try:
-            handshake = json.loads(path.read_text(encoding="utf-8"))
-        except FileNotFoundError as error:
-            raise GateUnavailable(
-                f"no gate at {path}: start TradeADE and enable the Trading Core plugin"
-            ) from error
-        except (OSError, ValueError) as error:
-            raise GateUnavailable(f"unreadable gate file at {path}: {error}") from error
-        if handshake.get("protocol") != PROTOCOL:
-            raise GateUnavailable(
-                f"gate speaks protocol {handshake.get('protocol')}, this client speaks {PROTOCOL}"
-            )
-        return handshake
+        return _read_handshake(self._gate_file or _gate_file())
 
-    def _call(self, method: str, path: str, payload: Optional[dict[str, Any]] = None) -> Any:
+    def _call(
+        self, method: str, path: str, payload: Optional[dict[str, Any]] = None
+    ) -> dict[str, Any]:
         handshake = self._handshake()
         url = f"http://{handshake['host']}:{handshake['port']}{path}"
         body = None if payload is None else json.dumps(payload).encode("utf-8")
@@ -154,11 +230,16 @@ class RiskGate:
             # Loopback only: never route this through a proxy.
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener.open(request, timeout=self._timeout) as response:
-                return json.loads(response.read().decode("utf-8"))
+                answer = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as error:
             raise GateUnavailable(f"gate returned HTTP {error.code}") from error
         except (urllib.error.URLError, TimeoutError, OSError) as error:
             raise GateUnavailable(f"gate did not answer: {error}") from error
+        except ValueError as error:
+            raise GateUnavailable(f"gate answered with something not JSON: {error}") from error
+        if not isinstance(answer, dict):
+            raise GateUnavailable("gate answered with JSON that is not an object")
+        return answer
 
     # -- the gate ---------------------------------------------------------
 
@@ -211,11 +292,15 @@ class RiskGate:
         answer = self._call("POST", "/v1/orders/check", payload)
         if not answer.get("allow"):
             raise GateRefused(answer.get("reason", "refused"), answer.get("detail"))
-        return Permit(
-            token=answer["token"],
-            mode=answer["mode"],
-            expires_in_ms=answer["expiresInMs"],
-        )
+        try:
+            return Permit(
+                token=answer["token"],
+                mode=answer["mode"],
+                expires_in_ms=answer["expiresInMs"],
+            )
+        except KeyError as error:
+            # An allow with no token cannot be settled, so it is no permit.
+            raise GateUnavailable(f"gate allowed the order without a {error} field") from error
 
     def settle(self, permit: Permit) -> float:
         """Spend the permit and report the outcome. Returns the day's loss.
@@ -237,7 +322,10 @@ class RiskGate:
         )
         if not answer.get("ok"):
             raise GateError(f"settle refused: {answer.get('reason')}")
-        return float(answer["dayLoss"])
+        try:
+            return float(answer["dayLoss"])
+        except (KeyError, TypeError, ValueError) as error:
+            raise GateUnavailable(f"gate settled without a usable dayLoss: {error}") from error
 
     def send_logs(self, records: list[dict[str, Any]]) -> dict[str, Any]:
         """Forward log records. Raises like any other call; `GateLogHandler` is

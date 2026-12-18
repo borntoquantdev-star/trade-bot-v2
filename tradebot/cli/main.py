@@ -41,9 +41,9 @@ from pathlib import Path
 from typing import Any
 
 from .. import __version__, runs
+from .._vendor.tradeade_gate import RiskGate
 from ..backtest import run_backtest, summary, trade_table, write_json
 from ..backtest.runner import BacktestError
-from .._vendor.tradeade_gate import RiskGate
 from ..brokers.base import BrokerError
 from ..brokers.gated import GatedBroker, gate_is_configured, venue_endpoint
 from ..brokers.gated import bot_id as gate_bot_id

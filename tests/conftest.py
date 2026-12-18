@@ -43,6 +43,19 @@ def _a_tradebot_logger_each_test_can_trust():
     logger.propagate = propagate
 
 
+@pytest.fixture(autouse=True)
+def _no_trading_app(tmp_path_factory, monkeypatch):
+    """Every test runs as if no trading app were open on this machine.
+
+    The app publishes its gate in ``~/.tradeade/gate.json``, and a run that
+    finds one sends every order through it.  A developer with the app open,
+    or with a file a crashed app left behind, otherwise got a suite that
+    failed on their machine alone.
+    """
+    monkeypatch.setenv("TRADEADE_GATE_DIR", str(tmp_path_factory.mktemp("no-trading-app")))
+    monkeypatch.delenv("TRADEADE_BOT_ID", raising=False)
+
+
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption(
         "--run-integration",

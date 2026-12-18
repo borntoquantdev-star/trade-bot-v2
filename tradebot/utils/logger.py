@@ -7,6 +7,7 @@ reload in a notebook or a test.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import sys
 from collections.abc import Iterable
@@ -73,12 +74,10 @@ def _write_console_as_utf8() -> None:
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is None:
             continue
-        try:
+        # A stream that will not take it - one already wrapped, a closed
+        # handle - keeps what it had.  Nothing here is worth a traceback.
+        with contextlib.suppress(OSError, ValueError):
             reconfigure(encoding="utf-8", errors="replace")
-        except (OSError, ValueError):
-            # A stream that will not take it - one already wrapped, a closed
-            # handle - keeps what it had.  Nothing here is worth a traceback.
-            pass
 
 
 __all__ = ["setup_logger"]

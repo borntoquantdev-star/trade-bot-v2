@@ -10,8 +10,8 @@ reads - prices, equity, positions, candles - passes straight through, so a
 bot the gate has stopped can still watch the market and explain itself.
 
 The wrapper is opt-in and absent by default: with no app running there is no
-handshake file, :func:`gate_is_configured` is false, and this module is never
-reached.  A bot run from a terminal behaves exactly as it did before.
+live handshake file, :func:`gate_is_configured` is false, and this module is
+never reached.  A bot run from a terminal behaves exactly as it did before.
 """
 
 from __future__ import annotations
@@ -19,16 +19,17 @@ from __future__ import annotations
 import logging
 import os
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 
 from .._vendor.tradeade_gate import (
-    GateError,
     GateRefused,
     GateUnavailable,
+    Mode,
     Permit,
     RiskGate,
-    _gate_file,
+    gate_is_running,
 )
+from .._vendor.tradeade_gate import Side as GateSide
 from ..types import SizedOrder
 from .base import BrokerError, OrderReceipt
 from .public_price import REST_ROOTS
@@ -45,14 +46,20 @@ class GateRefusedOrder(BrokerError):
 
 
 def gate_is_configured(gate_file: Any = None) -> bool:
-    """Is there an app to ask?  Decided by the handshake file, not by a flag.
+    """Is there an app to ask?
 
-    The app writes the file when it starts and the port and token in it change
-    every time, so this answers "is the gate reachable at all", which is the
-    only question worth asking before wrapping a broker.
+    A bot the app started always asks.  The app names it in TRADEADE_BOT_ID,
+    and if the gate is gone by the time it trades, every order is refused
+    rather than sent with nobody watching.
+
+    Started from a terminal, it asks only when a running app has published a
+    gate.  The app removes its handshake file when it stops, but a kill or a
+    crash leaves one behind; a file whose app has died is no gate, and reading
+    it as one would refuse every order of a run that never had one.
     """
-    path = gate_file or _gate_file()
-    return bool(path.exists())
+    if os.environ.get("TRADEADE_BOT_ID", "").strip():
+        return True
+    return gate_is_running(gate_file)
 
 
 def bot_id(config_path: str | None = None) -> str:
@@ -93,7 +100,7 @@ class GatedBroker:
         inner: Any,
         gate: RiskGate,
         *,
-        mode: str = "paper",
+        mode: Mode = "paper",
         endpoint: str | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
@@ -121,7 +128,7 @@ class GatedBroker:
         permit = self._ask(
             symbol=order.symbol,
             # Side is a str enum here and a plain string on the wire.
-            side=str(getattr(order.side, "value", order.side)),
+            side=cast(GateSide, str(getattr(order.side, "value", order.side))),
             qty=float(order.qty),
             price=float(order.limit_price),
             reduce_only=False,
@@ -140,7 +147,7 @@ class GatedBroker:
         permit = None
         try:
             permit = self._ask(symbol=symbol, side=None, qty=0.0, price=None, reduce_only=True)
-        except GateRefusedOrder as problem:
+        except Exception as problem:
             self._log.critical(
                 "closing %s with no permit (%s). Closing only reduces risk, so this is "
                 "not held back, but the app has no record of this order.",
@@ -155,7 +162,7 @@ class GatedBroker:
         self,
         *,
         symbol: str,
-        side: str | None,
+        side: GateSide | None,
         qty: float,
         price: float | None,
         reduce_only: bool,
@@ -171,11 +178,19 @@ class GatedBroker:
                 reduce_only=reduce_only,
             )
         except GateRefused as refusal:
-            raise GateRefusedOrder(f"the app's risk gate refused this order: {refusal}") from refusal
+            raise GateRefusedOrder(
+                f"the app's risk gate refused this order: {refusal}"
+            ) from refusal
         except GateUnavailable as outage:
             # Fail closed.  A kill switch that stops working when the app
             # closes is not a kill switch.
             raise GateRefusedOrder(f"the app's risk gate could not be asked: {outage}") from outage
+        except Exception as surprise:
+            # The engine handles BrokerError and nothing else; anything that
+            # escapes as another type skips its accounting and its warnings.
+            raise GateRefusedOrder(
+                f"the app's risk gate gave an answer this bot does not understand: {surprise!r}"
+            ) from surprise
 
     def _send(self, permit: Permit | None, send: Any) -> Any:
         try:
@@ -202,7 +217,7 @@ class GatedBroker:
         """
         try:
             self._gate.settle(permit)
-        except GateError as problem:
+        except Exception as problem:
             self._log.error(
                 "the order went through but the app was not told how it went (%s). "
                 "The fleet's daily loss is now missing this one.",
