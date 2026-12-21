@@ -173,6 +173,28 @@ class Candle:
 
 
 @dataclass(frozen=True)
+class FlowBar:
+    """Who was aggressive during one bar: volume bought at the ask and sold at the bid.
+
+    Built from a recorded trade tape, never from a candle: a candle's volume says how
+    much traded, and only the tape says which side crossed the spread to make it trade.
+    Only a bar the recorder watched from start to end becomes a ``FlowBar``; a bar it
+    missed is absent, not zero, because zero flow and no record are different facts.
+    """
+
+    open_time: datetime
+    interval: str
+    buy_volume: Decimal
+    sell_volume: Decimal
+    trades: int
+
+    @property
+    def delta(self) -> Decimal:
+        """Aggressive buying minus aggressive selling, in the base asset."""
+        return self.buy_volume - self.sell_volume
+
+
+@dataclass(frozen=True)
 class Position:
     """One open position as the exchange reports it."""
 

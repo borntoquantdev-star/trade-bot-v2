@@ -43,7 +43,17 @@ from ..intervals import interval_delta
 from ..money import ZERO
 from ..risk import risk_gate, trading_day
 from ..strategies.base import MarketView, Strategy
-from ..types import Candle, PortfolioState, Position, Reject, RejectCode, Side, Signal, SizedOrder
+from ..types import (
+    Candle,
+    FlowBar,
+    PortfolioState,
+    Position,
+    Reject,
+    RejectCode,
+    Side,
+    Signal,
+    SizedOrder,
+)
 from .result import BacktestResult, EquityPoint, Trade
 
 #: Reject codes the live engine turns into a halt.  Mirrored here so a
@@ -107,6 +117,7 @@ def _asked_to_leave(
     cash: Decimal,
     window: Sequence[Decimal],
     log: logging.Logger,
+    flow: Sequence[FlowBar] = (),
 ) -> str | None:
     """Does the strategy itself want out of this position on this bar?
 
@@ -121,6 +132,7 @@ def _asked_to_leave(
         equity=cash + held.unrealized(bar.close),
         position=held.position,
         recent_prices=tuple(window) + (bar.close,),
+        flow=tuple(flow),
     )
     try:
         return strategy.get_exit(market)
@@ -166,6 +178,7 @@ def run_backtest(
     log: logging.Logger | None = None,
     exchange: str = "",
     halt_on_limits: bool = True,
+    flow: Sequence[FlowBar] = (),
 ) -> BacktestResult:
     """Replay *candles* through *strategy* and the real risk gate.
 
@@ -180,6 +193,9 @@ def run_backtest(
             engine would halt on.  Turn it off to see what the rest of the
             period would have done, knowing the real bot would not have been
             there to see it.
+        flow: Recorded order flow at the candles' interval (see
+            :mod:`tradebot.data.tape`).  A strategy sees a flow bar when the
+            candle with the same open time closes, never before.
 
     Returns:
         A :class:`~tradebot.backtest.result.BacktestResult`.
@@ -208,6 +224,11 @@ def run_backtest(
     step = interval_delta(interval)
 
     bars.sort(key=lambda bar: bar.open_time)
+    tape = sorted(flow, key=lambda item: item.open_time)
+    if any(item.interval != interval for item in tape):
+        raise BacktestError(
+            f"order flow and candles must share one interval; the candles are {interval}"
+        )
     result = BacktestResult(
         symbol=symbol,
         interval=interval,
@@ -224,6 +245,9 @@ def run_backtest(
 
     limits = config.risk
     window: deque[Decimal] = deque(maxlen=max(config.trading.warmup_candles, 2))
+    seen_flow: deque[FlowBar] = deque(maxlen=window.maxlen)
+    next_flow = 0
+    candle_times = {bar.open_time for bar in bars}
     cash = config.starting_equity
     peak_equity = cash
     day = ""
@@ -238,6 +262,9 @@ def run_backtest(
 
     for index, bar in enumerate(bars):
         now = bar.open_time + step  # a decision is made when the bar closes
+        while next_flow < len(tape) and tape[next_flow].open_time <= bar.open_time:
+            seen_flow.append(tape[next_flow])
+            next_flow += 1
 
         # 1. An order approved on the previous bar meets this one.
         if pending is not None:
@@ -273,7 +300,7 @@ def run_backtest(
                 # A strategy may have its own - a time limit, a signal that
                 # faded - and the live loop honours those, so the replay has
                 # to as well, or the two would be testing different bots.
-                asked = _asked_to_leave(strategy, held, bar, symbol, cash, window, log)
+                asked = _asked_to_leave(strategy, held, bar, symbol, cash, window, log, seen_flow)
                 if asked is not None:
                     cash = _close(
                         cash, held, bar.close, bar.open_time, asked, limits.fee_rate, result
@@ -301,6 +328,7 @@ def run_backtest(
             equity=equity,
             position=held.position if held else None,
             recent_prices=tuple(window) + (bar.close,),
+            flow=tuple(seen_flow),
         )
         window.append(bar.close)
         try:
@@ -363,6 +391,13 @@ def run_backtest(
                 at=result.equity_curve[-1].at, equity=cash, in_position=False
             )
 
+    if tape:
+        result.flow_bars = sum(1 for item in tape if item.open_time in candle_times)
+        if result.flow_bars < len(bars):
+            result.warnings.append(
+                f"order flow was recorded for {result.flow_bars} of {len(bars)} bars; "
+                "on the rest the strategy saw no flow for that bar"
+            )
     strategy.cleanup()
     return result
 

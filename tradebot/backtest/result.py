@@ -105,6 +105,8 @@ class BacktestResult:
     rejects: Counter[str] = field(default_factory=Counter)
     signals: int = 0
     unfilled_orders: int = 0
+    #: Candles that had a completely recorded order-flow bar; 0 when none was given.
+    flow_bars: int = 0
     halted_at: datetime | None = None
     halt_reason: str = ""
     warnings: list[str] = field(default_factory=list)

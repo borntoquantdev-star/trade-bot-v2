@@ -1280,3 +1280,48 @@ def test_only_the_symbol_this_tick_priced_is_marked(tmp_path):
     elsewhere = Position(symbol="ETH_USDT_Perp", side=Side.BUY, qty=D("2"), entry_price=D("120"))
 
     assert engine._mark_to_market(D("1000"), D("100"), {"ETH_USDT_Perp": elsewhere}) == D("1000")
+
+
+# --- recorded order flow -------------------------------------------------------
+
+
+class RemembersFlow(ScriptedStrategy):
+    def __init__(self):
+        super().__init__(side=None)
+        self.flow: list = []
+
+    def get_signal(self, market: MarketView) -> Signal | None:
+        self.flow = list(market.flow)
+        return None
+
+
+def test_the_live_loop_hands_the_strategy_the_recorded_flow(tmp_path):
+    tape = tmp_path / "tape" / "hyperliquid" / "BTC" / f"{START.date().isoformat()}.jsonl"
+    tape.parent.mkdir(parents=True)
+    t0 = int(START.timestamp() * 1000)
+    rows = [{"k": "live", "t": t0 + s * 1000} for s in range(0, 61, 5)]
+    rows.insert(1, {"t": t0 + 2000, "px": "100000", "sz": "0.25", "side": "A", "tid": 1})
+    tape.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    strategy = RemembersFlow()
+    flow = {"source": "hyperliquid", "symbol": "BTC", "dir": str(tmp_path / "tape")}
+    engine, _, ticks = make_engine(
+        tmp_path, strategy=strategy, config_data={"trading": {"timeframe": "1m"}, "flow": flow}
+    )
+
+    ticks["now"] = START + timedelta(seconds=62)
+    engine.tick()
+
+    (bar,) = strategy.flow
+    assert (bar.open_time, bar.sell_volume, bar.delta) == (START, D("0.25"), D("-0.25"))
+
+
+def test_a_tape_that_cannot_be_read_is_no_flow_not_a_failed_tick(tmp_path):
+    (tmp_path / "tape").write_text("a file where the folder should be", encoding="utf-8")
+    strategy = RemembersFlow()
+    flow = {"source": "hyperliquid", "symbol": "BTC", "dir": str(tmp_path / "tape")}
+    engine, _, _ = make_engine(tmp_path, strategy=strategy, config_data={"flow": flow})
+
+    result = engine.tick()
+
+    assert result.error is None
+    assert strategy.flow == []

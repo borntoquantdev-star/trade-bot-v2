@@ -33,7 +33,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from ..types import Position, Signal
+from ..types import FlowBar, Position, Signal
 
 
 @dataclass(frozen=True)
@@ -53,6 +53,11 @@ class MarketView:
     equity: Decimal
     position: Position | None = None
     recent_prices: Sequence[Decimal] = field(default_factory=tuple)
+    #: Closed bars of recorded order flow at the strategy's timeframe, oldest first.
+    #: Empty when nothing was recorded (no ``flow`` config, or the recorder was off),
+    #: and a bar the recorder missed is simply not there: check ``open_time`` before
+    #: assuming two bars are neighbours.  Empty means "no opinion", never "no flow".
+    flow: Sequence[FlowBar] = field(default_factory=tuple)
 
     @property
     def in_position(self) -> bool:

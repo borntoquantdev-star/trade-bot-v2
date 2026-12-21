@@ -22,7 +22,7 @@ from tradebot.backtest.runner import BacktestError, exit_on_bar, fill_price
 from tradebot.core.config import load_config
 from tradebot.money import D
 from tradebot.strategies.base import MarketView, Strategy
-from tradebot.types import Candle, Side, Signal, SizedOrder
+from tradebot.types import Candle, FlowBar, Side, Signal, SizedOrder
 
 SYMBOL = "BTC_USDT_Perp"
 INTERVAL = "1h"
@@ -585,3 +585,46 @@ def test_a_strategy_that_wants_out_is_let_out_by_the_replay_too() -> None:
 
     assert len(result.trades) == 1
     assert result.trades[0].exit_reason == "the strategy asked"
+
+
+# --- recorded order flow ---------------------------------------------------------------
+
+
+class SeesFlow(Strategy):
+    def __init__(self):
+        super().__init__()
+        self.seen: list[tuple[datetime, tuple[FlowBar, ...]]] = []
+
+    def get_signal(self, market: MarketView) -> Signal | None:
+        self.seen.append((market.now, tuple(market.flow)))
+        return None
+
+
+def hour_bar(index: int, buy: str) -> FlowBar:
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    return FlowBar(start + timedelta(hours=index), "1h", D(buy), D("0"), 1)
+
+
+def test_the_backtest_shows_a_flow_bar_when_its_candle_closes_and_never_before():
+    strategy = SeesFlow()
+    flow = [hour_bar(0, "1"), hour_bar(2, "3")]  # hour 1 was not recorded
+
+    result = run_backtest(flat(4), strategy, config_for(), flow=flow)
+
+    seen = [[bar.buy_volume for bar in bars] for _, bars in strategy.seen]
+    assert seen == [[D("1")], [D("1")], [D("1"), D("3")]]
+    assert result.flow_bars == 2
+    assert any("2 of 4 bars" in warning for warning in result.warnings)
+
+
+def test_flow_at_another_interval_is_refused():
+    wrong = [FlowBar(datetime(2026, 1, 1, tzinfo=timezone.utc), "1m", D("1"), D("0"), 1)]
+    with pytest.raises(BacktestError, match="interval"):
+        run_backtest(flat(3), OnceAt(99), config_for(), flow=wrong)
+
+
+def test_a_backtest_without_flow_is_the_same_run_it_always_was():
+    with_nothing = run_backtest(flat(6), OnceAt(1), config_for())
+    with_empty = run_backtest(flat(6), OnceAt(1), config_for(), flow=())
+    assert with_nothing.final_equity == with_empty.final_equity
+    assert with_empty.flow_bars == 0 and not with_empty.warnings

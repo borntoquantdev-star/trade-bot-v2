@@ -32,11 +32,12 @@ from pathlib import Path
 from typing import Any
 
 from ..brokers.base import Broker, BrokerAuthError, BrokerError, OrderReceipt
+from ..data.tape import TapeFollower, TapeStore
 from ..money import ZERO, D
 from ..risk import Decision, explain, risk_gate, trading_day
 from ..strategies.base import MarketView, Strategy
 from ..trace import Trace
-from ..types import PortfolioState, Position, Reject, RejectCode, Signal, SizedOrder
+from ..types import FlowBar, PortfolioState, Position, Reject, RejectCode, Signal, SizedOrder
 from .config import BotConfig
 
 Clock = Callable[[], datetime]
@@ -219,6 +220,16 @@ class Engine:
         # The window must hold everything the warm-up asks for, or priming it
         # would silently throw away the oldest candles.
         self.prices: deque[Decimal] = deque(maxlen=max(history, config.trading.warmup_candles))
+        self.flow = (
+            TapeFollower(
+                TapeStore(config.flow.dir),
+                config.flow.source,
+                config.flow.symbol,
+                config.trading.timeframe,
+            )
+            if config.flow.enabled
+            else None
+        )
         self.max_consecutive_errors = max_consecutive_errors
         self._consecutive_errors = 0
         self._instrument = config.instrument
@@ -379,6 +390,7 @@ class Engine:
                 equity=equity,
                 position=positions.get(symbol),
                 recent_prices=tuple(self.prices),
+                flow=self._flow_bars(now),
             )
             self._market = market
 
@@ -482,6 +494,21 @@ class Engine:
             return self._record(result)
 
     # --- loop ------------------------------------------------------------
+
+    def _flow_bars(self, now: datetime) -> tuple[FlowBar, ...]:
+        """Recorded order flow up to *now*; nothing, never a failed tick, if it cannot be read.
+
+        The tape is an input like a price, but one the bot does not own: the app that
+        records it can be closed, paused or pointed elsewhere.  A strategy is told
+        "no flow" (an empty sequence) rather than handed an exception.
+        """
+        if self.flow is None:
+            return ()
+        try:
+            return self.flow.bars(now)
+        except Exception as exc:  # a damaged tape must not stop a bot that can still trade
+            self.log.warning("order flow could not be read: %r", exc)
+            return ()
 
     def run(
         self,

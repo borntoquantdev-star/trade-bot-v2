@@ -74,6 +74,7 @@ STRATEGIES = {
 | `position` | The open position on this symbol, or `None` |
 | `recent_prices` | Rolling window of observed marks, oldest first |
 | `in_position` | Shorthand for `position is not None` |
+| `flow` | Recorded order flow per closed bar, oldest first; empty unless `flow` is configured |
 
 `recent_prices` is primed from real candles at start-up - `trading.timeframe`
 and `trading.warmup_candles` in the config - and then extended with each
@@ -81,6 +82,22 @@ observed mark. So a 30-point indicator has its 30 points on the first
 iteration. What it does *not* get is highs, lows or volume: only closes. A
 strategy that needs true OHLCV needs `MarketView` widened first (see
 `docs/architecture.md`).
+
+`flow` is who was aggressive in each bar: `buy_volume` taken at the offer,
+`sell_volume` hit at the bid, their `delta`, and the number of `trades`. It
+comes from a trade tape the TradeADE app records from Hyperliquid's public
+trades (`flow:` in the config), from the day recording was switched on: no
+venue serves this as free history. Three things to design for:
+
+- **Empty is "no opinion".** No config, recorder off, or a run before the
+  first recorded day all give an empty `flow`. Return `None`, not a guess.
+- **A bar the recorder missed is absent, not zero.** Compare `open_time`s
+  before treating two entries as neighbours. A zero bar is a real quiet bar.
+- **It is mainnet flow.** The tape is Hyperliquid mainnet; a testnet bot
+  trading on it reads the real market and fills on a thinner one.
+
+The backtest shows a flow bar when the candle with the same open time closes,
+and reports how many of its candles had one; it never invents the rest.
 
 ## Rules
 

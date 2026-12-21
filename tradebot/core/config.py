@@ -120,7 +120,19 @@ DEFAULTS: dict[str, Any] = {
     },
     # Empty means "inherit from the chosen exchange".
     "instrument": {},
+    "flow": {
+        # Empty means off. "hyperliquid" reads the trade tape the trading app records.
+        "source": "",
+        # Empty means the trading symbol, when that is already a Hyperliquid coin.
+        "symbol": "",
+        # Empty means $TRADEADE_TAPE_DIR, which the trading app sets, else data/tape.
+        "dir": "",
+    },
 }
+
+#: Tapes something records.  The app records Hyperliquid's public trades only.
+FLOW_SOURCES = ("hyperliquid",)
+DEFAULT_TAPE_DIR = "data/tape"
 
 ENV_OVERRIDES: dict[str, tuple[str, str]] = {
     "TRADEBOT_EXCHANGE": ("", "exchange"),
@@ -142,6 +154,7 @@ ENV_OVERRIDES: dict[str, tuple[str, str]] = {
     "TRADEBOT_MAX_DAILY_LOSS_PCT": ("risk", "max_daily_loss_pct"),
     "TRADEBOT_MAX_DRAWDOWN_PCT": ("risk", "max_drawdown_pct"),
     "TRADEBOT_MAX_LEVERAGE": ("risk", "max_leverage"),
+    "TRADEADE_TAPE_DIR": ("flow", "dir"),
 }
 
 
@@ -226,6 +239,19 @@ class TradingSettings:
 
 
 @dataclass(frozen=True)
+class FlowSettings:
+    """Where recorded order flow comes from, if anywhere.  Off by default."""
+
+    source: str = ""
+    symbol: str = ""
+    dir: str = DEFAULT_TAPE_DIR
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.source)
+
+
+@dataclass(frozen=True)
 class BotConfig:
     """The whole configuration, parsed and validated."""
 
@@ -237,6 +263,7 @@ class BotConfig:
     instrument: InstrumentSpec
     starting_equity: Decimal
     source: str = "<defaults>"
+    flow: FlowSettings = FlowSettings()
 
     def secret_values(self) -> list[str]:
         """Every credential in this config, revealed, for a log redactor.
@@ -654,7 +681,30 @@ def _build(raw: Mapping[str, Any], source: str, exchange_was_set: bool = True) -
         instrument=instrument,
         starting_equity=starting_equity,
         source=source,
+        flow=_build_flow(raw.get("flow") or {}, exchange, symbol),
     )
+
+
+def _build_flow(flow_raw: Mapping[str, Any], exchange: str, trading_symbol: str) -> FlowSettings:
+    source = str(flow_raw.get("source", "") or "").strip().lower()
+    directory = str(flow_raw.get("dir", "") or "").strip() or DEFAULT_TAPE_DIR
+    if not source:
+        return FlowSettings(dir=directory)
+    if source not in FLOW_SOURCES:
+        raise ConfigError(
+            f"flow.source must be empty (off) or one of {', '.join(FLOW_SOURCES)}, got {source!r}"
+        )
+    symbol = str(flow_raw.get("symbol", "") or "").strip()
+    if not symbol:
+        if exchange != source:
+            raise ConfigError(
+                f"flow.symbol is required: this bot trades {trading_symbol} on {exchange}, "
+                f"and the {source} tape is named by coin (for example BTC)"
+            )
+        symbol = trading_symbol
+    if not symbol.isalnum():
+        raise ConfigError(f"flow.symbol must be a bare coin name such as BTC, got {symbol!r}")
+    return FlowSettings(source=source, symbol=symbol.upper(), dir=directory)
 
 
 def _check_symbol_shape(

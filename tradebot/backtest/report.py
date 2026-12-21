@@ -244,6 +244,7 @@ def to_dict(result: BacktestResult) -> dict:
         "exposure_pct": format(result.exposure_pct, "f"),
         "signals": result.signals,
         "unfilled_orders": result.unfilled_orders,
+        "flow_bars": result.flow_bars,
         "no_trade_reason": result.no_trade_reason,
         # The dashboard warns about a thin sample too, and must not keep its
         # own copy of the threshold: one judgement, one number, two readers.

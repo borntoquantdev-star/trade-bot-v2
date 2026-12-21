@@ -53,8 +53,10 @@ from ..core.config import BotConfig, ConfigError, describe, load_config
 from ..core.engine import Engine
 from ..data.fetch import download
 from ..data.store import DEFAULT_ROOT, CandleStore
+from ..data.tape import TapeStore
 from ..money import D
 from ..strategies import STRATEGIES, UnknownStrategy, build_strategy, describe_strategies
+from ..types import FlowBar
 from ..utils.logger import hide_secrets, setup_logger
 from .check import clearance as check_clearance
 from .check import run_check
@@ -824,8 +826,23 @@ def _backtest(config: BotConfig, args: argparse.Namespace, log: logging.Logger) 
         log.error("%s", exc)
         return 2
 
+    flow: tuple[FlowBar, ...] = ()
+    if config.flow.enabled:
+        tape = TapeStore(config.flow.dir)
+        flow = tuple(tape.load(config.flow.source, config.flow.symbol, interval, start, end))
+        log.info(
+            "order flow: %d recorded %s bars of %s %s from %s",
+            len(flow),
+            interval,
+            config.flow.source,
+            config.flow.symbol,
+            config.flow.dir,
+        )
+
     try:
-        result = run_backtest(candles, strategy, config, log=log, exchange=config.exchange)
+        result = run_backtest(
+            candles, strategy, config, log=log, exchange=config.exchange, flow=flow
+        )
     except BacktestError as exc:
         log.error("%s", exc)
         return 2
